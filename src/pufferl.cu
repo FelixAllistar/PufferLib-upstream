@@ -2668,7 +2668,7 @@ void run_sweep(Ini* ini, const char* exe_path) {
         .optimizer_reset_frequency = 50,
         .gp_max_obs = 750,
         .infer_batch_size = 4096,
-        .use_success_prob = downsample == 1,
+        .use_success_prob = 1,
         .prune_pareto = prune_pareto,
         .use_logit = use_logit,
         .global_search_scale = 1.0f,
@@ -2826,9 +2826,19 @@ void run_sweep(Ini* ini, const char* exe_path) {
             continue;
         }
         // points[]: learning-curve downsample, or 1 final score (e.g. selfplay).
+        // Stamp each curve point with its actual achieved step coordinate so
+        // Protein sees the true budget scaling curve, and record only the final
+        // point in the per-trial crash classifier.
+        float obs_sample[n_params];
         for (int pi = 0; pi < job->result.points; pi++) {
-            protein_sweep_observe(protein, job->sample,
-                job->result.scores[pi], job->result.costs[pi], 0);
+            memcpy(obs_sample, job->sample, n_params * sizeof(float));
+            if (space->cost_idx >= 0 && job->result.step_points[pi] > 0.0f) {
+                obs_sample[space->cost_idx] = space_normalize(
+                    &space->spaces[space->cost_idx], job->result.step_points[pi]);
+            }
+            bool terminal = (pi == job->result.points - 1);
+            protein_sweep_observe(protein, obs_sample,
+                job->result.scores[pi], job->result.costs[pi], 0, terminal);
         }
         printf("sweep run=%d score=%.4f cost=%.2f steps=%.0f random=%d gp_obs=%d pareto=%d\n",
             job->run, job->result.score, job->result.cost, job->result.steps,
