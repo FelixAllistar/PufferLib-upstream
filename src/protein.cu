@@ -828,6 +828,7 @@ static int float_cmp(const void *a, const void *b) {
 
 static float pinball(float a, float b, const float *x,
         const float *y, int n, float q) {
+    if (b < 0.0f) return FLT_MAX;
     float loss = 0.0f;
     for (int i = 0; i < n; i++) {
         float r = y[i] - (a + b * x[i]);
@@ -1008,7 +1009,7 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
             n_valid++;
         }
     }
-    if (n_valid >= sw->cm_min_samples) {
+    if (sw->early_stop_quantile > 0.0f && n_valid >= sw->cm_min_samples) {
         float *x = sw->ext_buf;
         float *y = x + n_valid;
         int j = 0;
@@ -1019,22 +1020,22 @@ ProteinSweepInfo protein_sweep_suggest(ProteinSweep *sw,
                 j++;
             }
         }
-        float sx = 0, sy = 0, sxx = 0, sxy = 0;
+        double sx = 0, sy = 0, sxx = 0, sxy = 0;
         for (int i = 0; i < n_valid; i++) {
             sx += x[i];
             sy += y[i];
-            sxx += x[i] * x[i];
-            sxy += x[i] * y[i];
+            sxx += (double)x[i] * x[i];
+            sxy += (double)x[i] * y[i];
         }
-        float det = n_valid * sxx - sx * sx;
-        float a_init = sy / fmaxf(n_valid, 1.0f), b_init = 0.0f;
-        if (fabsf(det) >= 1e-10f) {
-            b_init = (n_valid * sxy - sx * sy) / det;
-            a_init = (sy - b_init * sx) / n_valid;
+        double det = n_valid * sxx - sx * sx;
+        float a_init = (float)(sy / fmax((double)n_valid, 1.0)), b_init = 0.0f;
+        if (det > 1e-10 * n_valid * n_valid) {
+            b_init = (float)fmax(0.0, (n_valid * sxy - sx * sy) / det);
+            a_init = (float)((sy - b_init * sx) / n_valid);
         }
         float q = sw->early_stop_quantile;
-        float nm_x[3] = {a_init, a_init + 0.05f, a_init - 0.05f};
-        float nm_y[3] = {b_init, b_init - 0.05f, b_init + 0.05f};
+        float nm_x[3] = {a_init, a_init + 0.05f, a_init};
+        float nm_y[3] = {b_init, b_init, b_init + 0.05f};
         float nm_v[3];
         for (int i = 0; i < 3; i++) {
             nm_v[i] = pinball(nm_x[i], nm_y[i], x, y, n_valid, q);
