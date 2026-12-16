@@ -663,12 +663,14 @@ void protein_sweep_observe(ProteinSweep *sw, const float *norm_params,
 }
 
 int protein_sweep_should_stop(const ProteinSweep *sw, float score, float cost) {
+    if (!(sw->early_stop_quantile > 0.0f) || !sw->cm_fitted
+            || !isfinite(score) || !isfinite(cost) || cost <= 0.0f) {
+        return 0;
+    }
     if (sw->use_logit) {
         score = logit_transform(score);
     }
-    if (!sw->cm_fitted) {
-        return 0;
-    }
+    score *= sw->space->optimize_direction;
     float min_allowed = sw->cm_upper * 0.3f + 10.0f;
     if (cost < min_allowed) {
         return 0;

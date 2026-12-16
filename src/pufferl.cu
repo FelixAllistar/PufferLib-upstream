@@ -2749,6 +2749,17 @@ void run_sweep(Ini* ini, const char* exe_path) {
             puf_ini_put(ini, "base.gpu_offset", buf);
             snprintf(buf, sizeof(buf), "%d", pipefd[1]);
             puf_ini_put(ini, "base.result_fd", buf);
+            // Pass fitted quantile early-stopping curve snapshot to worker.
+            snprintf(buf, sizeof(buf), "%d", protein->cm_fitted);
+            puf_ini_put(ini, "sweep.early_stop_fitted", buf);
+            snprintf(buf, sizeof(buf), "%.9g", protein->cm_A);
+            puf_ini_put(ini, "sweep.early_stop_a", buf);
+            snprintf(buf, sizeof(buf), "%.9g", protein->cm_B);
+            puf_ini_put(ini, "sweep.early_stop_b", buf);
+            snprintf(buf, sizeof(buf), "%.9g", protein->cm_upper);
+            puf_ini_put(ini, "sweep.early_stop_upper", buf);
+            snprintf(buf, sizeof(buf), "%.9g", protein->cm_max_score);
+            puf_ini_put(ini, "sweep.early_stop_max_score", buf);
 
             int nkeys = 0;
             for (int s = 0; s < ini->num_sections; s++) {
@@ -3079,6 +3090,30 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     TrainResult result = {0};
     char final_checkpoint[4096] = {0};
 
+    // Snapshot of parent's Protein early-stop model (active in non-selfplay sweep workers).
+    int sweep_worker = (int)puf_ini_get(ini, "base", "result_fd") >= 0;
+    SweepSpace stop_space = {
+        .optimize_direction = strcmp(puf_ini_get_str(ini, "sweep", "goal"), "minimize") == 0 ? -1 : 1,
+    };
+    ProteinSweep stop_model = {
+        .space = &stop_space,
+        .use_logit = strcmp(puf_ini_get_str(ini, "sweep", "metric_distribution"), "logit") == 0,
+        .early_stop_quantile = (float)puf_ini_get(ini, "sweep", "early_stop_quantile"),
+        .cm_A = (float)puf_ini_get(ini, "sweep", "early_stop_a"),
+        .cm_B = (float)puf_ini_get(ini, "sweep", "early_stop_b"),
+        .cm_max_score = (float)puf_ini_get(ini, "sweep", "early_stop_max_score"),
+        .cm_upper = (float)puf_ini_get(ini, "sweep", "early_stop_upper"),
+        .cm_fitted = (int)puf_ini_get(ini, "sweep", "early_stop_fitted"),
+    };
+    double stop_warmup = fmin(0.20 * (double)total_timesteps, 100000000.0);
+    double stop_ring[30] = {0};
+    int stop_ring_n = 0, stop_ring_pos = 0;
+    int early_stopped = 0;
+    int* d_stop_flag = NULL;
+    if (sweep_worker && pufferl->nccl_comm != NULL && pufferl->hypers.world_size > 1) {
+        cudaMalloc(&d_stop_flag, sizeof(int));
+    }
+
     for (long epoch = 0; epoch < train_epochs; epoch++) {
         if (pufferl->hypers.async) {
             // Cleanba 2-slot: warmup fills slot 0; then collect into write
@@ -3210,10 +3245,66 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             dict_set(&last_log, "agent_steps", result.steps);
         }
         // Wait until the objective appears; do not treat negative values as missing.
-        if (episodes && dict_find(&new_log, target_key)) {
+        DictItem* metric_item = episodes ? dict_find(&new_log, target_key) : NULL;
+        if (metric_item) {
             puf_log_history_add(&log_history, &last_log);
+            stop_ring[stop_ring_pos] = metric_item->value;
+            stop_ring_pos = (stop_ring_pos + 1) % 30;
+            if (stop_ring_n < 30) {
+                stop_ring_n++;
+            }
+        }
+        int stop_code = 0;  // 1 = quantile early-stop, 2 = non-finite loss
+        if (sweep_worker) {
+            for (int i = 0; i < LOSS_N; i++) {
+                if (!isfinite(losses_host[i])) {
+                    stop_code = 2;
+                    break;
+                }
+            }
+            if (!stop_code && !use_selfplay && metric_item && stop_model.cm_fitted
+                    && stop_model.early_stop_quantile > 0.0f
+                    && result.steps > stop_warmup) {
+                double sum = 0.0;
+                for (int i = 0; i < stop_ring_n; i++) {
+                    sum += stop_ring[i];
+                }
+                double mean = sum / stop_ring_n;
+                double metric_v = metric_item->value;
+                double best_v = stop_space.optimize_direction < 0
+                    ? fmin(mean, metric_v) : fmax(mean, metric_v);
+                if (protein_sweep_should_stop(&stop_model, (float)best_v, result.cost)) {
+                    stop_code = 1;
+                }
+            }
+            if (d_stop_flag != NULL) {
+                cudaMemcpy(d_stop_flag, &stop_code, sizeof(int), cudaMemcpyHostToDevice);
+                ncclAllReduce(d_stop_flag, d_stop_flag, 1, ncclInt, ncclMax,
+                    pufferl->nccl_comm, 0);
+                cudaStreamSynchronize(0);
+                cudaMemcpy(&stop_code, d_stop_flag, sizeof(int), cudaMemcpyDeviceToHost);
+            }
         }
         dict_clear(&new_log);
+        if (stop_code == 2) {
+            fprintf(stderr, "sweep worker non-finite loss at step %.0f; aborting\n",
+                result.steps);
+            if (d_stop_flag != NULL) cudaFree(d_stop_flag);
+            close_pufferl(pufferl);
+            _exit(1);
+        }
+        if (stop_code == 1) {
+            early_stopped = 1;
+            if (ctx->artifact_owner && !final_checkpoint[0]) {
+                snprintf(final_checkpoint, sizeof(final_checkpoint),
+                    "%s/%016ld.bin", checkpoint_dir, pufferl->global_step);
+                puf_save_weights(pufferl, final_checkpoint);
+            }
+            break;
+        }
+    }
+    if (d_stop_flag != NULL) {
+        cudaFree(d_stop_flag);
     }
 
     // TrainResult curve: bin-mean over log_history (same as artifact metrics).
@@ -3264,8 +3355,8 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     // child vec workers in BUF_RUNNING/BUF_WAITING while rank 0 waitpid()s
     // (and previously poisoned rank-0 CUDA graphs if children exited early).
     close_pufferl(pufferl);
-    if (ctx->artifact_owner && !bot_ladder && !pool_eval && eval_episodes > 0
-            && eval_ckpt[0]) {
+    if (ctx->artifact_owner && !early_stopped && !bot_ladder && !pool_eval
+            && eval_episodes > 0 && eval_ckpt[0]) {
         puf_ini_put(ini, "base.load_model_path", eval_ckpt);
         TrainContext eval_ctx = {
             .rank = 0,
