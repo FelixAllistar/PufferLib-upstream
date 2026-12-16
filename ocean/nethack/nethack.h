@@ -191,7 +191,7 @@ static void nethack_bind_obs(Nethack* env) {
 static void nethack_init_settings(Nethack* env) {
     memset(&env->settings, 0, sizeof(env->settings));
     const char* source = getenv("NETHACKDIR");
-    if (source == NULL) source = "./vendor/fast-nle/build/dat";
+    if (source == NULL) source = "./vendor/pufferhack/build/dat";
 
     if (nethack_make_vardir(source, env->vardir, sizeof(env->vardir)) != 0) {
         fprintf(stderr, "nethack: failed to create vardir from source=%s\n", source);
@@ -201,6 +201,7 @@ static void nethack_init_settings(Nethack* env) {
     }
     env->settings.spawn_monsters = 1;
     env->settings.underfoot_glyphs = 1; // underfoot shows objects
+    env->settings.true_glyphs = true;
     snprintf(env->settings.options, sizeof(env->settings.options), "@%s",
              nethack_rc_path(nethack_options_override
                  ? nethack_options_override : NETHACK_DEFAULT_OPTIONS));
@@ -791,9 +792,6 @@ static void nethack_do_reset(Nethack* env) {
 
     nethack_bind_obs(env);
     env->obs.how_done = -2; // only really_done() sets it
-
-    // discovered types render as true glyphs on the map (engine opt-in)
-    setenv("NLE_TRUE_GLYPHS", "1", 1);
 
     // seed advance
     env->seed = env->seed * 6364136223846793005UL + 1442695040888963407UL;
