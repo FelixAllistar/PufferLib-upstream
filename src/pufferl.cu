@@ -13,6 +13,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <random>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -305,6 +306,7 @@ typedef struct {
     float momentum;
     int minibatch_size;
     float replay_ratio;
+    bool shuffle_agents;
     long total_timesteps;
     float max_grad_norm;
     float clip_coef;
@@ -536,7 +538,9 @@ typedef struct PuffeRL {
     RolloutBuf train_rollouts;  // Pre-allocated transposed copy for train_impl
     EnvBuf env;
     TrainGraph train_buf;
-    Prec train_state;  // (L, A, H) carry in env order; graph reads with dest_off
+    Prec train_state;  // (L, A, H) carry in training order; graph reads with dest_off
+    int* h_perm;       // pinned host buffer for per-epoch agent permutation
+    int* d_perm;       // device buffer [total_agents]: dest row -> source agent row
     cudaGraphExec_t* rollout_graphs;  // CPU: [slots][horizon][num_buffers]
     cudaGraphExec_t gpu_rollout_graph[2];  // GPU: full net+env horizon per slot
     cudaGraphExec_t train_cudagraph[2];  // per async slot; src pointers differ
@@ -1402,36 +1406,40 @@ static Float slice_rows(Float p, int off, int n) {
     return out;
 }
 
-// Transpose (A, B, C) → (B, A, C). Sequential, coalesced on dest rows.
-// Two types: actions are float32 (large discrete IDs); everything else is Prec.
-__global__ void transpose_102(precision_t* dst, const precision_t* src,
-        int A, int B, int C) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = A * B * C;
-    if (idx >= total) {
-        return;
+// Deterministic per-epoch Fisher-Yates permutation over agents [0, B).
+static void epoch_permutation(int* perm, int B, const Hypers* h, uint64_t epoch) {
+    for (int b = 0; b < B; b++) perm[b] = b;
+    if (!h->shuffle_agents) return;
+    std::seed_seq seed{(unsigned)h->seed, (unsigned)h->rank,
+        (unsigned)epoch, (unsigned)(epoch >> 32)};
+    std::mt19937 rng(seed);
+    for (int b = B - 1; b > 0; b--) {
+        int j = std::uniform_int_distribution<int>(0, b)(rng);
+        std::swap(perm[b], perm[j]);
     }
-    int a = idx / (B * C);
-    int rem = idx % (B * C);
-    int b = rem / C;
-    int c = rem % C;
-    dst[b * A * C + a * C + c] = src[idx];
 }
 
-#if !defined(PRECISION_FLOAT)
-__global__ void transpose_102(float* dst, const float* src, int A, int B, int C) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = A * B * C;
-    if (idx >= total) {
-        return;
-    }
-    int a = idx / (B * C);
-    int rem = idx % (B * C);
-    int b = rem / C;
-    int c = rem % C;
-    dst[b * A * C + a * C + c] = src[idx];
+// Transpose (T, B, C) -> (B, T, C) while gathering agents via perm[b].
+// Grid y is time (T); keeps full rollout offsets 64-bit wide.
+template <typename Elem>
+__global__ void transpose_102(Elem* dst, const Elem* src, const int* perm,
+        int B, int C) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * C) return;
+    int b = i / C, c = i % C;
+    int t = blockIdx.y;
+    dst[((long)b * gridDim.y + t) * C + c] = src[((long)t * B + perm[b]) * C + c];
 }
-#endif
+
+// Gather carry RNN state (L, B, H) into training order via perm[b].
+__global__ void gather_state(precision_t* dst, const precision_t* src,
+        const int* perm, int B, int H) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= B * H) return;
+    int b = i / H, h = i % H;
+    int l = blockIdx.y;
+    dst[((long)l * B + b) * H + h] = src[((long)l * B + perm[b]) * H + h];
+}
 
 // Cosine decay base → min over t in [0, T). Double for t/T (float loses
 // precision past 2^24). Caller passes epoch and total train epochs.
@@ -1467,20 +1475,18 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
     int obs_size = (int)src.observations.shape[2];
     int num_atns = (int)src.actions.shape[2];
     int mask_c = src.action_mask.shape[2];
-    transpose_102<<<grid_size(T * B * obs_size), BLOCK_SIZE, 0, stream>>>(
-        rollouts->observations.data, src.observations.data, T, B, obs_size);
-    transpose_102<<<grid_size(T * B * num_atns), BLOCK_SIZE, 0, stream>>>(
-        rollouts->actions.data, src.actions.data, T, B, num_atns);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
-        rollouts->logprobs.data, src.logprobs.data, T, B, 1);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
-        rollouts->rewards.data, src.rewards.data, T, B, 1);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
-        rollouts->terminals.data, src.terminals.data, T, B, 1);
-    transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
-        rollouts->values.data, src.values.data, T, B, 1);
-    transpose_102<<<grid_size(T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
-        rollouts->action_mask.data, src.action_mask.data, T, B, mask_c);
+    const int* perm = pufferl->d_perm;
+    auto launch_transpose = [&](auto* dst, const auto* s, int C) {
+        dim3 grid(grid_size(B * C), T);
+        transpose_102<<<grid, BLOCK_SIZE, 0, stream>>>(dst, s, perm, B, C);
+    };
+    launch_transpose(rollouts->observations.data, src.observations.data, obs_size);
+    launch_transpose(rollouts->actions.data, src.actions.data, num_atns);
+    launch_transpose(rollouts->logprobs.data, src.logprobs.data, 1);
+    launch_transpose(rollouts->rewards.data, src.rewards.data, 1);
+    launch_transpose(rollouts->terminals.data, src.terminals.data, 1);
+    launch_transpose(rollouts->values.data, src.values.data, 1);
+    launch_transpose(rollouts->action_mask.data, src.action_mask.data, mask_c);
 
     clamp_precision_kernel<<<grid_size(
         numel(rollouts->rewards.shape)), BLOCK_SIZE, 0, stream>>>(
@@ -1491,9 +1497,11 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             numel(pufferl->train_state.shape) * sizeof(precision_t), stream);
     } else {
         Prec slot_st = init_slot(src.initial_states, slot);
-        cudaMemcpyAsync(pufferl->train_state.data, slot_st.data,
-            numel(pufferl->train_state.shape) * sizeof(precision_t),
-            cudaMemcpyDeviceToDevice, stream);
+        int L = (int)pufferl->train_state.shape[0];
+        int H = (int)pufferl->train_state.shape[2];
+        dim3 grid(grid_size(B * H), L);
+        gather_state<<<grid, BLOCK_SIZE, 0, stream>>>(
+            pufferl->train_state.data, slot_st.data, perm, B, H);
     }
     puf_stamp<<<1, 1, 0, stream>>>(st + TE_MID);
 
@@ -1595,6 +1603,11 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     // Host write + H2D stay outside the graph; device ptr is what kernels read.
     cudaMemcpyAsync(pufferl->ppo_bufs.ent_coef, &current_ent_coef,
         sizeof(float), cudaMemcpyHostToDevice, train_stream);
+
+    // Upload per-epoch agent permutation outside the graph; synced before reuse below.
+    epoch_permutation(pufferl->h_perm, hypers->total_agents, hypers, (uint64_t)current_epoch);
+    assert(cudaMemcpyAsync(pufferl->d_perm, pufferl->h_perm,
+        hypers->total_agents * sizeof(int), cudaMemcpyHostToDevice, train_stream) == cudaSuccess);
 
     int slot = hypers->async ? pufferl->async_ready_slot : 0;
     int total_minibatches = hypers->replay_ratio * batch_size / hypers->minibatch_size;
@@ -1785,6 +1798,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .momentum = puf_ini_get(ini, "train", "momentum"),
         .minibatch_size = puf_ini_get(ini, "train", "minibatch_size"),
         .replay_ratio = puf_ini_get(ini, "train", "replay_ratio"),
+        .shuffle_agents = puf_ini_get(ini, "train", "shuffle_agents") != 0,
         .total_timesteps = puf_ini_get(ini, "train", "total_timesteps"),
         .max_grad_norm = puf_ini_get(ini, "train", "max_grad_norm"),
         .clip_coef = puf_ini_get(ini, "train", "clip_coef"),
@@ -1988,6 +2002,8 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     cudaMemset(pufferl->rng_offset, 0, (num_buffers + 1) * sizeof(long));
     cudaMalloc((void**)&pufferl->act_sizes, num_action_heads * sizeof(int));
     cudaMalloc((void**)&pufferl->losses, NUM_LOSSES * sizeof(float));
+    assert(cudaMallocHost((void**)&pufferl->h_perm, total_agents * sizeof(int)) == cudaSuccess);
+    assert(cudaMalloc((void**)&pufferl->d_perm, total_agents * sizeof(int)) == cudaSuccess);
 
     muon_init(&pufferl->muon, &primary->params_alloc, hypers.momentum, acts);
 
@@ -2100,6 +2116,7 @@ void close_pufferl(PuffeRL* p) {
     }
     nvmlShutdown();
     env_close(p->vec);
+    cudaFreeHost(p->h_perm);
 }
 
 // Dashboard
