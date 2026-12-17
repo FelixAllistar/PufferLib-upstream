@@ -6,6 +6,7 @@
 // K = floor(total_envs * min(1, M) / 3) driven strictly by normal-game failure mass M.
 // Uses PufferHack's native in-memory ph_ckpt_save_into / ph_ckpt_load / ph_set_seed.
 
+#include <assert.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -16,6 +17,8 @@
 
 #define NH_SCH_STAGES 32
 #define NH_SCH_BUCKETS 32
+#define NH_SCH_LINE_FLOOR 0.10
+#define NH_SCH_ASCENDED 15  // NetHack 3.6.6 game_end_types (hack.h)
 #define NH_SCH_MAX_SNAPS_DEFAULT 2048
 
 typedef struct {
@@ -25,8 +28,9 @@ typedef struct {
     int stage;          // 0..NH_SCH_STAGES-1 (depth - 1 clamped)
     int bucket;         // 0..NH_SCH_BUCKETS-1
     int is_arrival;     // 1 = first arrival on this stage, 0 = mid-stage bucket
-    int visits;         // practice starts from this snapshot
-    int wins;           // practice episodes that advanced past stage
+    uint64_t gen;       // unique publication ID, even when a slot is reused
+    int visits;         // completed attempts from this generation
+    int wins;           // attempts exceeding the inherited max_depth
     // Wrapper high-water marks so inherited progress is NEVER double-paid
     long prev_score;
     long prev_exp;
@@ -40,24 +44,17 @@ typedef struct {
 } NhSchoolSnap;
 
 typedef struct {
-    pthread_mutex_t mu;
-    int inited;
-    int enabled;
     float share;            // -1.0 = auto (M / 3), else fixed fraction in [0, 1]
-    int max_steps;          // 0 = disabled (native episode horizon)
-    float reseed_prob;      // probability of ph_set_seed() after ph_ckpt_load()
     int max_snaps;          // global cap on live snapshots (memory bounded)
     int total_envs;         // registered worker envs
     int active_practice;    // current concurrent practice slots in flight
     int n_snaps;            // currently populated snapshots (<= max_snaps)
-    int write_cursor;       // ring cursor once full
+    int active_per_stage[NH_SCH_STAGES];
     NhSchoolSnap* snaps;
 
     // Per-stage normal-game tracking (drives v8 failure mass M)
-    double norm_reached[NH_SCH_STAGES];
-    double norm_cleared[NH_SCH_STAGES];
-    int arrivals_per_stage[NH_SCH_STAGES];
-    int buckets_per_stage[NH_SCH_STAGES];
+    double mass[NH_SCH_STAGES];
+    int filled[NH_SCH_STAGES];
     uint64_t norm_episodes;
     uint64_t prac_episodes;
     uint64_t prac_advances;
@@ -65,11 +62,12 @@ typedef struct {
     uint64_t loads;
     uint64_t total_steps;
     uint64_t next_log_steps;
-    int max_stage_seen;
+    int norm_max_d, prac_max_d;
     uint64_t rng;
 } NhSchool;
 
-static NhSchool g_nh_school = { PTHREAD_MUTEX_INITIALIZER };
+static pthread_mutex_t nh_school_mu = PTHREAD_MUTEX_INITIALIZER;
+static NhSchool g_nh_school;
 
 static inline uint64_t nh_sch_rand(NhSchool* s) {
     uint64_t x = s->rng ? s->rng : 0x9E3779B97F4A7C15ULL;
@@ -107,104 +105,129 @@ static inline int nh_sch_bucket_of(int stage_steps, int hp, int hpmax, int ac,
     return (tbin << 3) | (ready << 2) | (b2 & 3);
 }
 
-static void nh_school_configure(int enabled, float share, int max_steps,
-                                float reseed_prob, int max_snaps) {
-    pthread_mutex_lock(&g_nh_school.mu);
-    if (!g_nh_school.inited) {
-        g_nh_school.inited = 1;
-        g_nh_school.enabled = enabled;
-        g_nh_school.share = share;
-        g_nh_school.max_steps = max_steps;
-        g_nh_school.reseed_prob = reseed_prob;
-        g_nh_school.max_snaps = max_snaps > 64 ? max_snaps : NH_SCH_MAX_SNAPS_DEFAULT;
-        g_nh_school.rng = 0xD1B54A32D192ED03ULL;
-        g_nh_school.next_log_steps = 500000;
-        if (enabled) {
-            g_nh_school.snaps = (NhSchoolSnap*)calloc(
-                (size_t)g_nh_school.max_snaps, sizeof(NhSchoolSnap));
-            fprintf(stderr,
-                "[nethack/school] v8 auto-school ENABLED: share=%.2f max_steps=%d "
-                "reseed=%.2f max_snaps=%d (stages=%d buckets=%d)\n",
-                share, max_steps, reseed_prob, g_nh_school.max_snaps,
-                NH_SCH_STAGES, NH_SCH_BUCKETS);
-        }
+// All access to the archive and admission counters is serialized by mu.
+// Disabled environments never register, including trainer configuration probes.
+static void nh_school_configure(float share, int max_steps, float reseed_prob, int max_snaps) {
+    NhSchool* s = &g_nh_school;
+    pthread_mutex_lock(&nh_school_mu);
+    if (s->total_envs++ == 0) {
+        s->share = share;
+        // Keep the default for capacities too small to cover every stage.
+        s->max_snaps = max_snaps >= NH_SCH_STAGES ? max_snaps : NH_SCH_MAX_SNAPS_DEFAULT;
+        s->snaps = (NhSchoolSnap*)calloc((size_t)s->max_snaps, sizeof(NhSchoolSnap));
+        if (!s->snaps) abort();
+        s->rng = 0xD1B54A32D192ED03ULL;
+        s->next_log_steps = 500000;
+        fprintf(stderr, "[nethack/school] v8 enabled share=%.2f max_steps=%d "
+                "reseed=%.2f max_snaps=%d stages=%d buckets=%d\n",
+                share, max_steps, reseed_prob, s->max_snaps, NH_SCH_STAGES, NH_SCH_BUCKETS);
     }
-    g_nh_school.total_envs++;
-    pthread_mutex_unlock(&g_nh_school.mu);
+    pthread_mutex_unlock(&nh_school_mu);
 }
 
-// Compute normal-game failure mass M in [0, 1] and per-stage sampling weights
+static void nh_school_unregister(void) {
+    NhSchool* s = &g_nh_school;
+    pthread_mutex_lock(&nh_school_mu);
+    if (--s->total_envs == 0) {
+        assert(s->active_practice == 0);
+        for (int i = 0; i < s->max_snaps; i++)
+            if (s->snaps[i].buf) ph_ckpt_free(s->snaps[i].buf);
+        free(s->snaps);
+        memset(s, 0, sizeof(*s));
+    }
+    pthread_mutex_unlock(&nh_school_mu);
+}
+
+// One failure per unsuccessful normal game. Every stage decays on every game.
+static void nh_school_record_normal_episode(int max_depth, int won) {
+    NhSchool* s = &g_nh_school;
+    int high = nh_sch_stage_of(max_depth);
+    pthread_mutex_lock(&nh_school_mu);
+    double alpha = s->norm_episodes++ ? 0.002 : 1.0;
+    for (int st = 0; st < NH_SCH_STAGES; st++)
+        s->mass[st] += alpha * ((!won && high == st) - s->mass[st]);
+    pthread_mutex_unlock(&nh_school_mu);
+}
+
+// Called under mu. Unavailable lines contribute neither mass nor sampling floor.
 static double nh_school_compute_mass(const NhSchool* s, double* weights) {
-    double total_w = 0.0;
-    int top_populated = -1;
+    double M = 0.0;
+    int eligible = 0;
     for (int st = 0; st < NH_SCH_STAGES; st++) {
-        weights[st] = 0.0;
-        if (s->arrivals_per_stage[st] == 0 && s->buckets_per_stage[st] == 0) continue;
-        top_populated = st;
-        double r = s->norm_reached[st];
-        double c = s->norm_cleared[st];
-        double fail = (r > 1.0) ? fmax(0.0, 1.0 - c / r) : 1.0;
-        // Weight by failure rate with small floor so mastered stages stay fresh
-        double w = 0.05 + 0.95 * fail;
-        weights[st] = w;
-        total_w += w;
+        if (!s->filled[st]) continue;
+        M += s->mass[st];
+        eligible++;
     }
-    if (top_populated < 0 || total_w <= 0.0) return 0.0;
-    // Frontier stage gets a slight boost so new depths get immediate practice
-    weights[top_populated] += 0.25 * total_w;
-    total_w *= 1.25;
-    // Actionable failure mass M = weighted failure across populated stages
-    double fail_sum = 0.0;
-    int n_pop = 0;
     for (int st = 0; st < NH_SCH_STAGES; st++) {
-        if (s->arrivals_per_stage[st] == 0 && s->buckets_per_stage[st] == 0) continue;
-        double r = s->norm_reached[st];
-        double c = s->norm_cleared[st];
-        double fail = (r > 1.0) ? fmax(0.0, 1.0 - c / r) : 1.0;
-        fail_sum += fail;
-        n_pop++;
+        weights[st] = 0;
+        if (!s->filled[st]) continue;
+        double w = M > 0 ? s->mass[st] / M : 1.0 / eligible;
+        weights[st] = NH_SCH_LINE_FLOOR / eligible + (1.0 - NH_SCH_LINE_FLOOR) * w;
     }
-    double M = n_pop > 0 ? (fail_sum / (double)n_pop) : 0.0;
-    if (M > 1.0) M = 1.0;
     return M;
 }
 
-static void nh_school_record_normal_episode(int max_depth) {
-    if (!g_nh_school.enabled) return;
-    pthread_mutex_lock(&g_nh_school.mu);
-    g_nh_school.norm_episodes++;
-    int max_st = nh_sch_stage_of(max_depth);
-    if (max_st > g_nh_school.max_stage_seen) g_nh_school.max_stage_seen = max_st;
-    // Exponential moving average so failure mass adapts cleanly as policy improves
-    const double decay = 0.995;
-    for (int st = 0; st <= max_st; st++) {
-        g_nh_school.norm_reached[st] = g_nh_school.norm_reached[st] * decay + 1.0;
-        if (st < max_st)
-            g_nh_school.norm_cleared[st] = g_nh_school.norm_cleared[st] * decay + 1.0;
-        else
-            g_nh_school.norm_cleared[st] *= decay;
-    }
-    pthread_mutex_unlock(&g_nh_school.mu);
+static double nh_school_target(const NhSchool* s, double M) {
+    return s->share < 0 ? fmin(1.0, M) / 3.0 : s->share;
 }
 
-static void nh_school_record_practice_done(int snap_idx, int advanced) {
-    if (!g_nh_school.enabled) return;
-    pthread_mutex_lock(&g_nh_school.mu);
-    if (g_nh_school.active_practice > 0) g_nh_school.active_practice--;
-    g_nh_school.prac_episodes++;
-    if (advanced) g_nh_school.prac_advances++;
-    if (snap_idx >= 0 && snap_idx < g_nh_school.n_snaps) {
-        g_nh_school.snaps[snap_idx].visits++;
-        if (advanced) g_nh_school.snaps[snap_idx].wins++;
+// A failed load, forced reset or close releases its original charge without
+// inventing an episode. Replacement during play invalidates only slot credit.
+static void nh_school_release(int stage, int idx, uint64_t gen, int completed, int advanced) {
+    NhSchool* s = &g_nh_school;
+    pthread_mutex_lock(&nh_school_mu);
+    assert(s->active_practice > 0 && s->active_per_stage[stage] > 0);
+    s->active_practice--;
+    s->active_per_stage[stage]--;
+    if (completed) {
+        s->prac_episodes++;
+        s->prac_advances += advanced;
+        NhSchoolSnap* snap = &s->snaps[idx];
+        if (snap->gen == gen) {
+            snap->visits++;
+            snap->wins += advanced;
+        }
     }
-    pthread_mutex_unlock(&g_nh_school.mu);
+    pthread_mutex_unlock(&nh_school_mu);
+}
+
+// Disjoint ranges reserve capacity for every depth. The remainder goes to
+// the first stages. Slots within each range are filled contiguously.
+static int nh_school_begin(const NhSchool* s, int stage) {
+    int extra = s->max_snaps % NH_SCH_STAGES;
+    return stage * (s->max_snaps / NH_SCH_STAGES) + (stage < extra ? stage : extra);
+}
+
+// On overflow rotate the oldest member of the most represented cell.
+// Treat genuine arrivals as a separate cell, protecting its last member.
+static int nh_school_slot(NhSchool* s, int stage, int arrival) {
+    int begin = nh_school_begin(s, stage), end = nh_school_begin(s, stage + 1);
+    if (begin + s->filled[stage] < end) {
+        s->n_snaps++;
+        return begin + s->filled[stage]++;
+    }
+    int count[NH_SCH_BUCKETS + 1] = {0};
+    int victim = -1, largest = 0;
+    for (int i = begin; i < end; i++) {
+        NhSchoolSnap* x = &s->snaps[i];
+        count[x->is_arrival ? NH_SCH_BUCKETS : x->bucket]++;
+    }
+    for (int i = begin; i < end; i++) {
+        NhSchoolSnap* x = &s->snaps[i];
+        int n = count[x->is_arrival ? NH_SCH_BUCKETS : x->bucket];
+        if (!arrival && x->is_arrival && n == 1) continue;
+        if (victim < 0 || n > largest || (n == largest && x->gen < s->snaps[victim].gen)) {
+            victim = i;
+            largest = n;
+        }
+    }
+    return victim;
 }
 
 static void nh_school_save_snap(ph_game* game, int stage, int bucket, int is_arrival,
                                 long prev_score, long prev_exp, long prev_gold, long start_gold,
                                 int max_depth, int max_xp, int min_ac, int special_seen,
                                 const unsigned long long floors_bits[16]) {
-    if (!g_nh_school.enabled || !game) return;
     // Serialize outside mutex into a scratch buffer, then swap into pool under mutex
     void* tmp_buf = NULL;
     size_t tmp_cap = 0;
@@ -214,41 +237,16 @@ static void nh_school_save_snap(ph_game* game, int stage, int bucket, int is_arr
         return;
     }
 
-    pthread_mutex_lock(&g_nh_school.mu);
-    int slot = -1;
-    // First look for an existing slot in the same (stage, bucket) if pool is >= 50% full
-    if (g_nh_school.n_snaps >= g_nh_school.max_snaps / 2) {
-        int matches = 0, oldest = -1;
-        for (int i = 0; i < g_nh_school.n_snaps; i++) {
-            if (g_nh_school.snaps[i].stage == stage && g_nh_school.snaps[i].bucket == bucket) {
-                matches++;
-                if (oldest < 0 || g_nh_school.snaps[i].visits > g_nh_school.snaps[oldest].visits)
-                    oldest = i;
-            }
-        }
-        if (matches >= 2 && oldest >= 0) slot = oldest;
-    }
+    pthread_mutex_lock(&nh_school_mu);
+    int slot = nh_school_slot(&g_nh_school, stage, is_arrival);
     if (slot < 0) {
-        if (g_nh_school.n_snaps < g_nh_school.max_snaps) {
-            slot = g_nh_school.n_snaps++;
-        } else {
-            // Overwrite ring cursor, skipping the deepest frontier stage when possible
-            for (int tries = 0; tries < 8; tries++) {
-                int cand = g_nh_school.write_cursor++ % g_nh_school.max_snaps;
-                if (g_nh_school.snaps[cand].stage < g_nh_school.max_stage_seen || tries == 7) {
-                    slot = cand;
-                    break;
-                }
-            }
-        }
+        pthread_mutex_unlock(&nh_school_mu);
+        ph_ckpt_free(tmp_buf);
+        return;
     }
-
     NhSchoolSnap* dst = &g_nh_school.snaps[slot];
-    if (dst->buf) {
-        if (dst->is_arrival) g_nh_school.arrivals_per_stage[dst->stage]--;
-        else g_nh_school.buckets_per_stage[dst->stage]--;
-        ph_ckpt_free(dst->buf);
-    }
+    void* retired = dst->buf;
+    dst->gen = ++g_nh_school.saves;
     dst->buf = tmp_buf;
     dst->len = len;
     dst->cap = tmp_cap;
@@ -266,50 +264,43 @@ static void nh_school_save_snap(ph_game* game, int stage, int bucket, int is_arr
     dst->min_ac = min_ac;
     dst->special_seen = special_seen;
     memcpy(dst->floors_bits, floors_bits, sizeof(dst->floors_bits));
-    if (is_arrival) g_nh_school.arrivals_per_stage[stage]++;
-    else g_nh_school.buckets_per_stage[stage]++;
-    if (stage > g_nh_school.max_stage_seen) g_nh_school.max_stage_seen = stage;
-    g_nh_school.saves++;
-    pthread_mutex_unlock(&g_nh_school.mu);
+    pthread_mutex_unlock(&nh_school_mu);
+    if (retired) ph_ckpt_free(retired);
 }
 
 // Try to claim a practice slot and copy out a chosen snapshot into caller's scratch buffer.
 // Returns snap_idx (>=0) if practice was granted, or -1 for a normal Turn-1 episode.
 static int nh_school_try_claim(NhSchoolSnap* out_meta, void** out_buf, size_t* out_cap) {
-    if (!g_nh_school.enabled) return -1;
-    pthread_mutex_lock(&g_nh_school.mu);
+    pthread_mutex_lock(&nh_school_mu);
     if (g_nh_school.n_snaps == 0) {
-        pthread_mutex_unlock(&g_nh_school.mu);
+        pthread_mutex_unlock(&nh_school_mu);
         return -1;
     }
     double weights[NH_SCH_STAGES];
     double M = nh_school_compute_mass(&g_nh_school, weights);
-    double target_share = (g_nh_school.share < 0.0f) ? (M / 3.0) : (double)g_nh_school.share;
-    int K = (int)floor((double)g_nh_school.total_envs * target_share);
-    if (K < 1 && target_share > 0.0 && g_nh_school.total_envs >= 4) K = 1;
-    if (g_nh_school.active_practice >= K) {
-        pthread_mutex_unlock(&g_nh_school.mu);
+    int K = (int)floor(g_nh_school.total_envs * nh_school_target(&g_nh_school, M));
+    // If the cap falls, let current practice episodes drain naturally.
+    int chosen_stage = -1;
+    double best_shortage = 0;
+    if (g_nh_school.active_practice < K) {
+        for (int st = 0; st < NH_SCH_STAGES; st++) {
+            double shortage = K * weights[st] - g_nh_school.active_per_stage[st];
+            if (shortage > best_shortage) {
+                chosen_stage = st;
+                best_shortage = shortage;
+            }
+        }
+    }
+    if (chosen_stage < 0) {
+        pthread_mutex_unlock(&nh_school_mu);
         return -1;
     }
 
-    // Sample stage proportional to weights[]
-    double sum = 0.0;
-    for (int st = 0; st < NH_SCH_STAGES; st++) sum += weights[st];
-    double u = nh_sch_randf(&g_nh_school) * sum;
-    int chosen_stage = g_nh_school.max_stage_seen;
-    double acc = 0.0;
-    for (int st = 0; st < NH_SCH_STAGES; st++) {
-        acc += weights[st];
-        if (weights[st] > 0.0 && acc >= u) { chosen_stage = st; break; }
-    }
-
-    // Reservoir-sample a snapshot in chosen_stage (preferring less-visited / mixed-win ones)
     int best = -1;
     double best_score = -1e9;
-    int seen = 0;
-    for (int i = 0; i < g_nh_school.n_snaps; i++) {
-        if (g_nh_school.snaps[i].stage != chosen_stage || !g_nh_school.snaps[i].buf) continue;
-        seen++;
+    int begin = nh_school_begin(&g_nh_school, chosen_stage);
+    int end = begin + g_nh_school.filled[chosen_stage];
+    for (int i = begin; i < end; i++) {
         // Learnability + low-visit bonus + jitter
         double n = (double)g_nh_school.snaps[i].visits;
         double p = (n > 0.0) ? ((double)g_nh_school.snaps[i].wins / n) : 0.5;
@@ -317,7 +308,7 @@ static int nh_school_try_claim(NhSchoolSnap* out_meta, void** out_buf, size_t* o
         if (sc > best_score) { best_score = sc; best = i; }
     }
     if (best < 0) {
-        pthread_mutex_unlock(&g_nh_school.mu);
+        pthread_mutex_unlock(&nh_school_mu);
         return -1;
     }
 
@@ -325,7 +316,7 @@ static int nh_school_try_claim(NhSchoolSnap* out_meta, void** out_buf, size_t* o
     if (*out_cap < src->len) {
         void* nb = realloc(*out_buf, src->len);
         if (!nb) {
-            pthread_mutex_unlock(&g_nh_school.mu);
+            pthread_mutex_unlock(&nh_school_mu);
             return -1;
         }
         *out_buf = nb;
@@ -335,34 +326,49 @@ static int nh_school_try_claim(NhSchoolSnap* out_meta, void** out_buf, size_t* o
     *out_meta = *src;
     out_meta->buf = *out_buf;
     g_nh_school.active_practice++;
+    g_nh_school.active_per_stage[chosen_stage]++;
     g_nh_school.loads++;
-    pthread_mutex_unlock(&g_nh_school.mu);
+    pthread_mutex_unlock(&nh_school_mu);
     return best;
 }
 
-static void nh_school_tick_log(void) {
-    if (!g_nh_school.enabled) return;
-    pthread_mutex_lock(&g_nh_school.mu);
-    g_nh_school.total_steps++;
-    if (g_nh_school.total_steps >= g_nh_school.next_log_steps) {
-        g_nh_school.next_log_steps += 2000000;
+// Log raw depth reached during play, excluding inherited high-water marks.
+static void nh_school_tick_log(int practice, int depth) {
+    NhSchool* s = &g_nh_school;
+    pthread_mutex_lock(&nh_school_mu);
+    int* peak = practice ? &s->prac_max_d : &s->norm_max_d;
+    if (depth > *peak) *peak = depth;
+    if (++s->total_steps >= s->next_log_steps) {
+        s->next_log_steps += 2000000;
         double weights[NH_SCH_STAGES];
-        double M = nh_school_compute_mass(&g_nh_school, weights);
-        double target = (g_nh_school.share < 0.0f) ? (M / 3.0) : (double)g_nh_school.share;
-        int K = (int)floor((double)g_nh_school.total_envs * target);
-        fprintf(stderr,
-            "[nethack/school] steps=%llu snaps=%d/%d max_depth=%d active=%d/%d (target=%.3f M=%.3f) "
-            "norm_ep=%llu prac_ep=%llu prac_adv=%llu saves=%llu loads=%llu\n",
-            (unsigned long long)g_nh_school.total_steps,
-            g_nh_school.n_snaps, g_nh_school.max_snaps, g_nh_school.max_stage_seen + 1,
-            g_nh_school.active_practice, K, target, M,
-            (unsigned long long)g_nh_school.norm_episodes,
-            (unsigned long long)g_nh_school.prac_episodes,
-            (unsigned long long)g_nh_school.prac_advances,
-            (unsigned long long)g_nh_school.saves,
-            (unsigned long long)g_nh_school.loads);
+        double M = nh_school_compute_mass(s, weights);
+        double target = nh_school_target(s, M);
+        int K = (int)floor(s->total_envs * target);
+        char top[160] = "";
+        size_t used = 0;
+        uint32_t shown = 0;
+        for (int rank = 0; rank < 3; rank++) {
+            int best = -1;
+            for (int st = 0; st < NH_SCH_STAGES; st++) {
+                if ((shown & (1u << st)) || s->mass[st] <= 0) continue;
+                if (best < 0 || s->mass[st] > s->mass[best]) best = st;
+            }
+            if (best < 0) break;
+            shown |= 1u << best;
+            used += snprintf(top + used, sizeof(top) - used, "%sD%d=%.4f(%d%s)",
+                             rank ? "," : "", best + 1, s->mass[best],
+                             s->active_per_stage[best], s->filled[best] ? "" : ",empty");
+        }
+        fprintf(stderr, "[nethack/school] steps=%llu snaps=%d/%d norm_max_d=%d prac_max_d=%d "
+                "active=%d/%d M=%.4f target=%.4f top_mass(active)=%s "
+                "norm_ep=%llu prac_ep=%llu prac_adv=%llu saves=%llu loads=%llu\n",
+                (unsigned long long)s->total_steps, s->n_snaps, s->max_snaps,
+                s->norm_max_d, s->prac_max_d, s->active_practice, K, M, target,
+                used ? top : "-", (unsigned long long)s->norm_episodes,
+                (unsigned long long)s->prac_episodes, (unsigned long long)s->prac_advances,
+                (unsigned long long)s->saves, (unsigned long long)s->loads);
     }
-    pthread_mutex_unlock(&g_nh_school.mu);
+    pthread_mutex_unlock(&nh_school_mu);
 }
 
 #endif // NETHACK_SCHOOL_H
