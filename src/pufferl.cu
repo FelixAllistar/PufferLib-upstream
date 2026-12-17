@@ -329,6 +329,9 @@ typedef struct {
     int gpu_id;
     int num_threads;
     int seed;
+    int rnd;
+    float rnd_scale, rnd_lr, rnd_gamma, rnd_keep, rnd_grad_clip, rnd_reward_clip;
+    int rnd_hidden, rnd_features, rnd_normalize, rnd_rows, rnd_episodic;
 } Hypers;
 
 // Rank / device context for one process in a multi-GPU train job.
@@ -541,6 +544,7 @@ typedef struct PuffeRL {
     Prec train_state;  // (L, A, H) carry in training order; graph reads with dest_off
     int* h_perm;       // pinned host buffer for per-epoch agent permutation
     int* d_perm;       // device buffer [total_agents]: dest row -> source agent row
+    struct Rnd* rnd;   // train.rnd; NULL when off
     cudaGraphExec_t* rollout_graphs;  // CPU: [slots][horizon][num_buffers]
     cudaGraphExec_t gpu_rollout_graph[2];  // GPU: full net+env horizon per slot
     cudaGraphExec_t train_cudagraph[2];  // per async slot; src pointers differ
@@ -1463,7 +1467,17 @@ __global__ void puf_stamp(unsigned long long* dst) {
     *dst = t;
 }
 
-static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
+#include "rnd.cu"
+
+static inline const precision_t* puf_decoder_saved_input(void* dec_activs) {
+#ifdef PUFFER_NETHACK
+    return ((NethackDecoderActivations*)dec_activs)->saved_input.data;
+#else
+    return ((DecoderActivations*)dec_activs)->saved_input.data;
+#endif
+}
+
+static void prepare_epoch(PuffeRL* pufferl, RolloutBuf src, int slot,
         cudaStream_t stream) {
     Hypers* hypers = &pufferl->hypers;
     RolloutBuf* rollouts = &pufferl->train_rollouts;
@@ -1491,6 +1505,9 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
     clamp_precision_kernel<<<grid_size(
         numel(rollouts->rewards.shape)), BLOCK_SIZE, 0, stream>>>(
         rollouts->rewards.data, -1.0f, 1.0f, numel(rollouts->rewards.shape));
+    if (pufferl->rnd) {
+        rnd_train_epoch(pufferl->rnd, rollouts, B, perm, stream);
+    }
 
     if (hypers->reset_every_horizon || src.initial_states.data == NULL) {
         cudaMemsetAsync(pufferl->train_state.data, 0,
@@ -1504,6 +1521,16 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             pufferl->train_state.data, slot_st.data, perm, B, H);
     }
     puf_stamp<<<1, 1, 0, stream>>>(st + TE_MID);
+}
+
+static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
+        cudaStream_t stream) {
+    Hypers* hypers = &pufferl->hypers;
+    RolloutBuf* rollouts = &pufferl->train_rollouts;
+    unsigned long long* st = pufferl->profile.stamps + slot * NUM_TE;
+    if (!pufferl->rnd) {
+        prepare_epoch(pufferl, src, slot, stream);
+    }
 
     int batch_size = hypers->total_agents * hypers->horizon;
     int mb_segs = hypers->minibatch_size / hypers->horizon;
@@ -1543,6 +1570,13 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             hypers->gamma, hypers->gae_lambda,
             hypers->vtrace_rho_clip, hypers->vtrace_c_clip, Nmb, Tmb);
         graph.mb_returns = graph.mb_gae_v;
+        if (pufferl->rnd) {
+            rnd_value_advantage(pufferl->rnd,
+                puf_decoder_saved_input(pufferl->train_activs.decoder),
+                graph.mb_terminals.data, hypers->vtrace ? graph.mb_imp.data : NULL,
+                graph.mb_advantages.data, dest_off, Nmb, Tmb, 0,
+                hypers->vtrace_rho_clip, hypers->vtrace_c_clip, stream);
+        }
 
         ppo_loss_fwd_bwd(dec, p_logstd, graph,
             pufferl->act_sizes, pufferl->losses,
@@ -1555,16 +1589,28 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             ? pufferl->ppo_bufs.grad_logstd : Float();
         Float grad_values = pufferl->ppo_bufs.grad_values;
         arch_backward(&primary->arch, primary->weights, pufferl->train_activs,
-            grad_logits, grad_logstd, grad_values, stream);
+            grad_logits, grad_logstd, grad_values, stream,
+            pufferl->rnd ? pufferl->rnd->v_g : NULL,
+            pufferl->rnd ? pufferl->rnd->vh_params : NULL);
 
+        Rnd* rnd = pufferl->rnd;
         if (pufferl->nccl_comm != NULL && hypers->world_size > 1) {
             ncclAllReduce(pufferl->grad.data, pufferl->grad.data,
                 numel(pufferl->grad.shape), NCCL_PRECISION, ncclAvg,
                 pufferl->nccl_comm, stream);
+            if (rnd) {
+                ncclResult_t result = ncclAllReduce(rnd->vh_grads, rnd->vh_grads,
+                    rnd->trunk + 1, ncclFloat, ncclAvg, pufferl->nccl_comm, stream);
+                assert(result == ncclSuccess);
+            }
         }
         muon_step(&pufferl->muon, primary->master_weights,
             USE_BF16 ? primary->param.data : NULL,
             pufferl->grad, hypers->max_grad_norm, stream);
+        if (rnd) {
+            rnd_update(rnd, rnd->vh_step, rnd->vh_params, rnd->vh_grads,
+                rnd->vh_m, rnd->vh_v, rnd->trunk + 1, NULL, stream);
+        }
     }
     puf_stamp<<<1, 1, 0, stream>>>(st + TE_E);
 }
@@ -1613,6 +1659,9 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     int total_minibatches = hypers->replay_ratio * batch_size / hypers->minibatch_size;
     bool first = hypers->cudagraphs && pufferl->train_cudagraph[slot] == NULL;
     profile_begin("train_forward_backward", hypers->profile);
+    if (pufferl->rnd) {
+        prepare_epoch(pufferl, src, slot, train_stream);
+    }
     if (first) {
         double t_cap = wall_clock();
         assert(cudaStreamBeginCapture(
@@ -1821,6 +1870,18 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .gpu_id = ctx->gpu_id,
         .num_threads = puf_ini_get(ini, "vec", "num_threads"),
         .seed = puf_ini_get(ini, "base", "seed"),
+        .rnd = (int)puf_ini_get(ini, "train", "rnd"),
+        .rnd_scale = (float)puf_ini_get(ini, "train", "rnd_scale"),
+        .rnd_lr = (float)puf_ini_get(ini, "train", "rnd_lr"),
+        .rnd_gamma = (float)puf_ini_get(ini, "train", "rnd_gamma"),
+        .rnd_keep = (float)puf_ini_get(ini, "train", "rnd_keep"),
+        .rnd_grad_clip = (float)puf_ini_get(ini, "train", "rnd_grad_clip"),
+        .rnd_reward_clip = (float)puf_ini_get(ini, "train", "rnd_reward_clip"),
+        .rnd_hidden = (int)puf_ini_get(ini, "train", "rnd_hidden"),
+        .rnd_features = (int)puf_ini_get(ini, "train", "rnd_features"),
+        .rnd_normalize = (int)puf_ini_get(ini, "train", "rnd_normalize"),
+        .rnd_rows = (int)puf_ini_get(ini, "train", "rnd_rows"),
+        .rnd_episodic = (int)puf_ini_get(ini, "train", "rnd_episodic"),
     };
     Dict vec_kwargs = {0};
     dict_copy(&vec_kwargs, puf_ini_section(ini, "vec", 0));
@@ -2065,6 +2126,12 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     cudaMemset(pufferl->losses, 0, NUM_LOSSES * sizeof(float));
     cudaMemcpy(pufferl->muon.lr, &hypers.lr, sizeof(float), cudaMemcpyHostToDevice);
     cudaMemset(pufferl->muon.mb.data, 0, numel(pufferl->muon.mb.shape) * sizeof(float));
+    if (hypers.rnd) {
+        pufferl->rnd = rnd_create(&pufferl->hypers, input_size,
+            (unsigned)hypers.seed * 7919u, (long)minibatch_segments * horizon,
+            total_agents, total_agents, hypers.hidden_size, 1,
+            pufferl->nccl_comm, pufferl->train_stream);
+    }
 
 #ifdef PUFFER_NETHACK
     nethack_policy_init(ini);
@@ -3240,6 +3307,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             }
         }
         dict_set(&new_log, "perf/train", train_total);
+        if (pufferl->rnd) {
+            rnd_log(pufferl->rnd, &new_log, "");
+        }
         memset(pufferl->profile.accum, 0, sizeof(pufferl->profile.accum));
 
         if (use_selfplay) {

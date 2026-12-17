@@ -90,3 +90,30 @@ static void create_custom_decoder(Decoder* dec) {
     (void)dec;
 #endif
 }
+
+// General train.rnd input features (src/rnd.cu): raw observation floats.
+__global__ void rnd_raw_features_kernel(
+        float* x, const precision_t* obs, const int* kept_idx, long n,
+        int obs_size) {
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    int row = kept_idx ? kept_idx[i / obs_size] : (int)(i / obs_size);
+    x[i] = to_float(obs[(long)row * obs_size + (i % obs_size)]);
+}
+static int rnd_raw_obs_size = 0;
+static int custom_rnd_input_size(int obs_size) {
+    rnd_raw_obs_size = obs_size;
+    return obs_size;
+}
+static void custom_rnd_features(
+        float* x, const precision_t* obs, const int* kept_idx, int n,
+        cudaStream_t stream) {
+    long total = (long)n * rnd_raw_obs_size;
+    if (total <= 0) {
+        return;
+    }
+    rnd_raw_features_kernel<<<(unsigned)((total + 255) / 256), 256, 0, stream>>>(
+        x, obs, kept_idx, total, rnd_raw_obs_size);
+}

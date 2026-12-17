@@ -137,6 +137,7 @@ struct Env {
     // v8 auto-school state (zero overhead when pool == 0)
     int pool;
     int pool_max_steps;
+    int pool_burst;
     float pool_reseed_prob;
     uint8_t in_practice;
     uint8_t prac_start_stage;
@@ -898,6 +899,24 @@ static void nethack_do_reset(Nethack* env) {
                     unsigned long cseed = env->seed ^ 0xA24BAED4963EE407ULL;
                     ph_set_seed((ph_game*)env->ctx, cseed, cseed ^ 0x9E3779B97F4A7C15ULL, 0, cseed);
                 }
+                int burst_dead = 0;
+                if (env->pool_burst > 0) {
+                    static const char kBurstDirs[8] = {'k','u','l','n','j','b','h','y'};
+                    unsigned long bs = env->seed ^ (meta.gen * 0x9E3779B97F4A7C15ULL) ^ 0xD1B54A32D192ED03ULL;
+                    bs ^= bs >> 30; bs *= 0xBF58476D1CE4E5B9ULL; bs ^= bs >> 27;
+                    int nb = 1 + (int)(bs % (unsigned long)env->pool_burst);
+                    for (int bi = 0; bi < nb && !env->obs.done; bi++) {
+                        bs = bs * 6364136223846793005ULL + 1442695040888963407ULL;
+                        nethack_send_key(env, kBurstDirs[(bs >> 56) & 7u]);
+                    }
+                    burst_dead = env->obs.done ? 1 : 0;
+                }
+                if (burst_dead) {
+                    // Burst killed the agent; restore the un-bursted snapshot cleanly.
+                    ph_ckpt_load((ph_game*)env->ctx, env->sch_buf, meta.len);
+                    burst_dead = 0;
+                }
+                {
                 nle_obs_refresh(env->ctx, &env->obs);
                 env->in_practice = 1;
                 env->prac_snap_idx = sidx;
@@ -920,6 +939,7 @@ static void nethack_do_reset(Nethack* env) {
                 memcpy(env->stats.floors_bits, meta.floors_bits, sizeof(meta.floors_bits));
                 short ps[2 * NETHACK_PATH_MAX];
                 nle_path_drain(env->ctx, ps, NETHACK_PATH_MAX);
+                }
             } else {
                 nh_school_release(meta.stage, sidx, meta.gen, 0, 0);
             }
@@ -1379,6 +1399,7 @@ void puf_init(Env* env, Dict* kwargs) {
     env->pool = (int)dict_get(kwargs, "pool");
     if (env->pool) {
         env->pool_max_steps = (int)dict_get(kwargs, "pool_max_steps");
+        env->pool_burst = (int)dict_get(kwargs, "pool_burst");
         env->pool_reseed_prob = dict_get(kwargs, "pool_reseed_prob");
         nh_school_configure(dict_get(kwargs, "pool_share"), env->pool_max_steps,
                             env->pool_reseed_prob, (int)dict_get(kwargs, "pool_max_snaps"));

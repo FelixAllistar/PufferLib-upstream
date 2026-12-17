@@ -826,13 +826,26 @@ Prec arch_forward(Arch* p, Weights& w, Activations& activations,
     return p->decoder.forward(w.decoder, activations.decoder, h, stream);
 }
 
+// Extra linear value head on trunk output (train.rnd's intrinsic value): grad_h[i, j] += g[i] * w[j].
+__global__ void add_head_grad(precision_t* grad_h, const float* g, const float* w, long n, int H) {
+    long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    grad_h[i] = from_float(to_float(grad_h[i]) + g[i / H] * w[i % H]);
+}
+
 void arch_backward(Arch* p, Weights& w,
         Activations& activations, Float grad_logits,
-        Float grad_logstd, Float grad_value, cudaStream_t stream) {
+        Float grad_logstd, Float grad_value, cudaStream_t stream,
+        const float* head_grad = NULL, const float* head_w = NULL) {
     int B = grad_logits.shape[0], TT = grad_logits.shape[1];
     Prec grad_h = p->decoder.backward(w.decoder,
         activations.decoder, *puf_squeeze(&grad_logits, 0),
         grad_logstd, *puf_squeeze(&grad_value, 0), stream);
+    if (head_grad) {
+        long n = (long)grad_h.shape[0] * grad_h.shape[1];
+        add_head_grad<<<(unsigned)((n + BLOCK_SIZE - 1) / BLOCK_SIZE), BLOCK_SIZE, 0, stream>>>(
+            grad_h.data, head_grad, head_w, n, (int)grad_h.shape[1]);
+    }
     grad_h = p->network.backward(w.network,
         *puf_unsqueeze(&grad_h, 0, B, TT), activations.network, stream);
     p->encoder.backward(w.encoder, activations.encoder, grad_h, stream);
