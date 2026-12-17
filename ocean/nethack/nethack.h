@@ -130,6 +130,25 @@ struct Env {
     float mask_search20; // 1 removes SEARCH20 from the action space
     float mask_run; // 1 removes RUN from the action space
     float multi_role; // 1 = random role/race/gender/align per reset (challenge protocol)
+    float role_valkyrie; // 1 = Valkyrie single-role (when multi_role == 0)
+    float ac_coef;       // monotonic best-AC improvement reward
+    float special_coef;  // one-shot special-level milestone reward (Mines/Sokoban/Medusa/Castle/Gehennom)
+
+    // v8 auto-school state (zero overhead when pool == 0)
+    int pool;
+    float pool_share;
+    int pool_max_steps;
+    float pool_reseed_prob;
+    int pool_max_snaps;
+    int in_practice;
+    int prac_snap_idx;
+    int prac_start_stage;
+    int cur_stage;
+    int stage_steps;
+    int special_seen;
+    uint32_t stage_bucket_seen;
+    void* sch_buf;
+    size_t sch_cap;
 
     Log log;
     Stats stats; // scalar counters first; the per-level visited map trails off
@@ -142,6 +161,7 @@ struct Env {
 };
 
 #include "macros.h"
+#include "nethack_school.h"
 
 
 // init
@@ -806,6 +826,12 @@ static void nethack_do_reset(Nethack* env) {
                  nethack_rc_path_opts(rcp, sizeof(rcp),
                      "name:Agent,role:random,race:random,gender:random,"
                      "align:random," NETHACK_OPTIONS_TAIL "!status_updates"));
+    } else if (env->role_valkyrie != 0.0f) {
+        char rcp[512];
+        snprintf(env->settings.options, sizeof(env->settings.options), "@%s",
+                 nethack_rc_path_opts(rcp, sizeof(rcp),
+                     "name:Agent,role:Val,race:dwa,gender:fem,"
+                     "align:law," NETHACK_OPTIONS_TAIL "!status_updates"));
     }
     env->settings.initial_seeds.seeds[0] = env->seed;
     env->settings.initial_seeds.seeds[1] = env->seed ^ 0x9E3779B97F4A7C15UL;
@@ -847,6 +873,51 @@ static void nethack_do_reset(Nethack* env) {
     env->stats.max_xp = (int)env->blstats[NLE_BL_XP];
     env->stats.min_ac = (int)env->blstats[NLE_BL_AC];
     env->stats.last_ac = (int)env->blstats[NLE_BL_AC];
+    env->in_practice = 0;
+    env->prac_snap_idx = -1;
+    env->prac_start_stage = 0;
+    env->cur_stage = nh_sch_stage_of(env->prev_depth);
+    env->stage_steps = 0;
+    env->special_seen = ph_special_level((ph_game*)env->ctx);
+    env->stage_bucket_seen = 0;
+
+    // v8 auto-school: optionally load a snapshot into this freshly started game
+    if (env->pool) {
+        NhSchoolSnap meta;
+        int sidx = nh_school_try_claim(&meta, &env->sch_buf, &env->sch_cap);
+        if (sidx >= 0) {
+            int rc = ph_ckpt_load((ph_game*)env->ctx, env->sch_buf, meta.len);
+            if (rc == 0) {
+                if (env->pool_reseed_prob > 0.0f &&
+                    ((float)((env->seed >> 40) & 0xFFFFFFu) / 16777216.0f) < env->pool_reseed_prob) {
+                    unsigned long cseed = env->seed ^ 0xA24BAED4963EE407ULL;
+                    ph_set_seed((ph_game*)env->ctx, cseed, cseed ^ 0x9E3779B97F4A7C15ULL, 0, cseed);
+                }
+                nle_obs_refresh(env->ctx, &env->obs);
+                env->in_practice = 1;
+                env->prac_snap_idx = sidx;
+                env->prac_start_stage = meta.stage;
+                env->cur_stage = meta.stage;
+                env->prev_score = meta.prev_score;
+                env->prev_exp = meta.prev_exp;
+                env->prev_gold = meta.prev_gold;
+                env->start_gold = meta.start_gold;
+                env->prev_depth = (int)env->blstats[NLE_BL_DEPTH];
+                env->prev_time = env->blstats[NLE_BL_TIME];
+                env->prev_floor = (unsigned)(env->blstats[NLE_BL_DNUM] << 8 | env->blstats[NLE_BL_DLEVEL]);
+                env->stats.max_depth = meta.max_depth;
+                env->stats.max_xp = meta.max_xp;
+                env->stats.min_ac = meta.min_ac;
+                env->stats.last_ac = (int)env->blstats[NLE_BL_AC];
+                env->special_seen = meta.special_seen;
+                memcpy(env->stats.floors_bits, meta.floors_bits, sizeof(meta.floors_bits));
+                short ps[2 * NETHACK_PATH_MAX];
+                nle_path_drain(env->ctx, ps, NETHACK_PATH_MAX);
+            } else {
+                nh_school_record_practice_done(-1, 0);
+            }
+        }
+    }
     nethack_pack_obs(env);
 }
 
@@ -970,7 +1041,21 @@ static float nethack_reward(Nethack* env) {
 
     long ac = env->blstats[NLE_BL_AC];
     env->stats.last_ac = (int)ac;
-    if ((int)ac < env->stats.min_ac) env->stats.min_ac = (int)ac;
+    if ((int)ac < env->stats.min_ac) {
+        if (env->ac_coef > 0.0f && (int)ac >= -20) {
+            int delta = env->stats.min_ac - (int)ac;
+            r += env->ac_coef * (float)delta;
+        }
+        env->stats.min_ac = (int)ac;
+    }
+    if (env->special_coef > 0.0f && !env->obs.done) {
+        int sp = ph_special_level((ph_game*)env->ctx);
+        int fresh_sp = sp & ~env->special_seen;
+        if (fresh_sp) {
+            r += env->special_coef * (float)__builtin_popcount((unsigned)fresh_sp);
+            env->special_seen |= sp;
+        }
+    }
     if (!env->obs.done) { // death-step blstats are torn down
         env->stats.last_gold = env->blstats[NLE_BL_GOLD];
         env->stats.last_exp = env->blstats[NLE_BL_EXP];
@@ -1178,10 +1263,55 @@ void puf_step(Nethack* env) {
     env->agents[0].rewards[0] = reward;
     env->stats.ret += reward;
 
-    int done = env->obs.done || env->stats.length >= NETHACK_MAX_EPISODE_STEPS;
+    int step_cap = (env->in_practice && env->pool_max_steps > 0)
+                   ? env->pool_max_steps : NETHACK_MAX_EPISODE_STEPS;
+    int done = env->obs.done || env->stats.length >= step_cap;
     env->agents[0].terminals[0] = done ? 1.0f : 0.0f; // truncation reported as terminal too
+
+    // v8 auto-school: snapshot new stage arrivals & readiness buckets (live, non-terminal only)
+    if (env->pool && !done) {
+        nh_school_tick_log();
+        int st = nh_sch_stage_of((int)env->blstats[NLE_BL_DEPTH]);
+        int sp = ph_special_level((ph_game*)env->ctx);
+        if (st > env->cur_stage) {
+            env->cur_stage = st;
+            env->stage_steps = 0;
+            env->stage_bucket_seen = 0;
+            int b = nh_sch_bucket_of(0, (int)env->blstats[NLE_BL_HP], (int)env->blstats[NLE_BL_HPMAX],
+                                     (int)env->blstats[NLE_BL_AC], (int)env->blstats[NLE_BL_HUNGER],
+                                     (int)env->blstats[NLE_BL_XP], sp,
+                                     (int)env->blstats[NLE_BL_X], (int)env->blstats[NLE_BL_Y]);
+            env->stage_bucket_seen |= (1u << b);
+            nh_school_save_snap((ph_game*)env->ctx, st, b, 1,
+                                env->prev_score, env->prev_exp, env->prev_gold, env->start_gold,
+                                env->stats.max_depth, env->stats.max_xp, env->stats.min_ac,
+                                env->special_seen, env->stats.floors_bits);
+        } else {
+            env->stage_steps++;
+            if (st > 0 && (env->stage_steps == 32 || env->stage_steps == 128 || env->stage_steps == 512)) {
+                int b = nh_sch_bucket_of(env->stage_steps, (int)env->blstats[NLE_BL_HP],
+                                         (int)env->blstats[NLE_BL_HPMAX], (int)env->blstats[NLE_BL_AC],
+                                         (int)env->blstats[NLE_BL_HUNGER], (int)env->blstats[NLE_BL_XP],
+                                         sp, (int)env->blstats[NLE_BL_X], (int)env->blstats[NLE_BL_Y]);
+                if (!(env->stage_bucket_seen & (1u << b))) {
+                    env->stage_bucket_seen |= (1u << b);
+                    nh_school_save_snap((ph_game*)env->ctx, st, b, 0,
+                                        env->prev_score, env->prev_exp, env->prev_gold, env->start_gold,
+                                        env->stats.max_depth, env->stats.max_xp, env->stats.min_ac,
+                                        env->special_seen, env->stats.floors_bits);
+                }
+            }
+        }
+    }
+
     if (done) {
-        nethack_add_log(env, env->obs.done ? env->obs.how_done : -1);
+        if (env->in_practice) {
+            int advanced = (nh_sch_stage_of(env->stats.max_depth) > env->prac_start_stage) ? 1 : 0;
+            nh_school_record_practice_done(env->prac_snap_idx, advanced);
+        } else {
+            nethack_add_log(env, env->obs.done ? env->obs.how_done : -1);
+            if (env->pool) nh_school_record_normal_episode(env->stats.max_depth);
+        }
         // eager same-thread reset: the terminal step returns the fresh obs
         nethack_do_reset(env);
     } else {
@@ -1193,6 +1323,11 @@ void puf_close(Nethack* env) {
     if (env->ctx != NULL) {
         nle_end(env->ctx);
         env->ctx = NULL;
+    }
+    if (env->sch_buf) {
+        free(env->sch_buf);
+        env->sch_buf = NULL;
+        env->sch_cap = 0;
     }
     nethack_rm_vardir(env->vardir);
     env->vardir[0] = '\0';
@@ -1234,6 +1369,16 @@ void puf_init(Env* env, Dict* kwargs) {
     env->mask_search20 = dict_get(kwargs, "mask_search20");
     env->mask_run = dict_get(kwargs, "mask_run");
     env->multi_role = dict_get(kwargs, "multi_role");
+    env->role_valkyrie = dict_get(kwargs, "role_valkyrie");
+    env->ac_coef = dict_get(kwargs, "ac_coef");
+    env->special_coef = dict_get(kwargs, "special_coef");
+    env->pool = (int)dict_get(kwargs, "pool");
+    env->pool_share = dict_get(kwargs, "pool_share");
+    env->pool_max_steps = (int)dict_get(kwargs, "pool_max_steps");
+    env->pool_reseed_prob = dict_get(kwargs, "pool_reseed_prob");
+    env->pool_max_snaps = (int)dict_get(kwargs, "pool_max_snaps");
+    nh_school_configure(env->pool, env->pool_share, env->pool_max_steps,
+                        env->pool_reseed_prob, env->pool_max_snaps);
 }
 
 // Export order: outcomes first (score/depth/reaches/deaths), then action
