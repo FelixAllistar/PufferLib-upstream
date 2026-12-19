@@ -255,6 +255,10 @@ void alloc_register(Allocator* a, Int* t) {
     _alloc_register(a, (void**)&t->data, t->shape, sizeof(int));
 }
 
+void alloc_register(Allocator* a, Byte* t) {
+    _alloc_register(a, (void**)&t->data, t->shape, sizeof(unsigned char));
+}
+
 void alloc_create(Allocator* alloc) {
     assert(cudaMalloc(&alloc->mem, alloc->total_bytes) == cudaSuccess
         && "alloc_create: cudaMalloc failed");
@@ -351,15 +355,20 @@ typedef struct ObsTensor {
 // Each rollout buffer manages a constant subset of environments
 // Simulation + inference overlap across buffers
 // Note: experimental async path adds an extra slot dimension.
+#if PUF_PACKED_MASK
+typedef Byte RolloutMask;
+#else
+typedef Prec RolloutMask;
+#endif
 struct RolloutBuf {
-    Prec observations;  // (horizon, agents, input_size)
+    Byte observations;  // Last axis in bytes. Wider envs store precision_t as before.
     Prec initial_states;
     Float actions;      // (horizon, agents, num_atns) float32: large discrete IDs
     Prec values;        // (horizon, agents)
     Prec logprobs;      // ...
     Prec rewards;
     Prec terminals;
-    Prec action_mask;   // (horizon, agents, mask_size)
+    RolloutMask action_mask;
 };
 
 // Buffers are initialized as raw structs with only shape information.
@@ -368,21 +377,27 @@ struct RolloutBuf {
 void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
         int T, int B, int input_size, int num_atns, int mask_size) {
     memset(bufs, 0, sizeof(*bufs));
-    bufs->observations = {.shape = {T, B, input_size}};
+    int obs_bytes = input_size * (sizeof(obs_t) == 1 ? 1 : sizeof(precision_t));
+    bufs->observations = {.shape = {T, B, obs_bytes}};
     bufs->actions      = {.shape = {T, B, num_atns}};
     bufs->values       = {.shape = {T, B}};
     bufs->logprobs     = {.shape = {T, B}};
     bufs->rewards      = {.shape = {T, B}};
     bufs->terminals    = {.shape = {T, B}};
-    bufs->action_mask  = {.shape = {T, B, mask_size}};
+#if PUF_PACKED_MASK
+    mask_size = (mask_size + 7) / 8;
+#endif
+    bufs->action_mask = {.shape = {T, B, mask_size}};
     Prec* prec_fields[] = {
-        &bufs->observations, &bufs->values, &bufs->logprobs,
-        &bufs->rewards, &bufs->terminals, &bufs->action_mask,
+        &bufs->values, &bufs->logprobs,
+        &bufs->rewards, &bufs->terminals,
     };
     for (int i = 0; i < (int)(sizeof(prec_fields) / sizeof(prec_fields[0])); i++) {
         alloc_register(alloc, prec_fields[i]);
     }
+    alloc_register(alloc, &bufs->observations);
     alloc_register(alloc, &bufs->actions);
+    alloc_register(alloc, &bufs->action_mask);
 }
 
 // Rank-2 or rank-3 time-major tensor. F==0 means rank-2 (zero-terminated shape);
@@ -405,6 +420,11 @@ Float puf_time_view(Float p, int start_t, int T) {
         .data = p.data + (long)start_t * B * stride_f,
         .shape = {T, B, F},
     };
+}
+
+Byte puf_time_view(Byte p, int start_t, int T) {
+    return {.data = p.data + (long)start_t * p.shape[1] * p.shape[2],
+        .shape = {T, p.shape[1], p.shape[2]}};
 }
 
 RolloutBuf rollout_time_view(RolloutBuf* base, int start_t, int T) {
@@ -540,6 +560,10 @@ typedef struct PuffeRL {
     RolloutBuf rollouts;
     RolloutBuf train_rollouts;  // Pre-allocated transposed copy for train_impl
     EnvBuf env;
+    Prec sampling_obs;
+#if PUF_PACKED_MASK
+    Prec sampling_mask;
+#endif
     TrainGraph train_buf;
     Prec train_state;  // (L, A, H) carry in training order; graph reads with dest_off
     int* h_perm;       // pinned host buffer for per-epoch agent permutation
@@ -787,6 +811,36 @@ Float puf_slice(Float p, int t, int start, int count) {
     };
 }
 
+#if PUF_PACKED_MASK
+__global__ void pack_action_mask(unsigned char* bits, const precision_t* mask,
+    int rows, int width) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = (width + 7) / 8;
+    if (idx >= rows * stride) {
+        return;
+    }
+    int row = idx / stride;
+    int start = idx % stride * 8;
+    unsigned char byte = 0;
+    for (int bit = 0; bit < 8 && start + bit < width; bit++) {
+        float value = to_float(mask[row * width + start + bit]);
+        assert(value == 0 || value == 1);
+        byte |= (value != 0) << bit;
+    }
+    bits[idx] = byte;
+}
+
+__global__ void unpack_action_mask(precision_t* mask, const unsigned char* bits,
+    int rows, int width) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < rows * width) {
+        int row = idx / width;
+        int col = idx % width;
+        mask[idx] = from_float((bits[row * ((width + 7) / 8) + col / 8] >> (col % 8)) & 1);
+    }
+}
+#endif
+
 static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         cudaStream_t stream) {
     Hypers* hypers = &pufferl->hypers;
@@ -803,17 +857,20 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
     int* layout = vec->policy_layout;
 
     // Copy observations, rewards, terminals from GPU env buffers to rollout buffer
-    ObsTensor* obs_env = &env->obs;
-    int n = block_size * obs_env->shape[1];
-    Prec obs_dst = puf_slice(rollouts.observations, t, start, block_size);
-    // Env obs -> rollout: D2D if same type, else cast (float/uchar → precision_t).
+    int n = block_size * OBS_SIZE;
+    long offset = (long)start * OBS_SIZE;
+    obs_t* src = env->obs.data + offset;
+    Byte obs = rollouts.observations;
+    unsigned char* dst = obs.data + ((long)t * obs.shape[1] + start) * obs.shape[2];
+    precision_t* input = (precision_t*)dst;
+    if (sizeof(obs_t) == 1) {
+        cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToDevice, stream);
+        input = pufferl->sampling_obs.data + offset;
+    }
     if (sizeof(obs_t) == sizeof(precision_t)) {
-        cudaMemcpyAsync(obs_dst.data,
-            obs_env->data + (long)start * obs_env->shape[1],
-            n * sizeof(precision_t), cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(input, src, n * sizeof(precision_t), cudaMemcpyDeviceToDevice, stream);
     } else {
-        cast<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(
-            obs_dst.data, obs_env->data + (long)start * obs_env->shape[1], n);
+        cast<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(input, src, n);
     }
 
     Prec rew_dst = puf_slice(rollouts.rewards, t, start, block_size);
@@ -823,9 +880,14 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         term_dst.data, env->terminals.data + start, block_size);
 
     // Mask always allocated (env-written or synthetic all-ones). Continuous ignores it in sample.
-    int mask_size = rollouts.action_mask.shape[2];
+    int mask_size = env->action_mask.shape[1];
     int mask_stride = mask_size;
+#if PUF_PACKED_MASK
+    Prec mask_slice = {.data = pufferl->sampling_mask.data + (long)start * mask_size,
+        .shape = {block_size, mask_size}};
+#else
     Prec mask_slice = puf_slice(rollouts.action_mask, t, start, block_size);
+#endif
     cast<<<grid_size(block_size * mask_size), BLOCK_SIZE, 0, stream>>>(
         mask_slice.data,
         env->action_mask.data + (long)start * mask_size,
@@ -847,11 +909,10 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         Prec* st = &pol->buffer_states[buf];
 
         int sub = start + off;
-        Prec obs_b  = puf_slice(rollouts.observations, t, sub, n);
+        Prec obs_b = {.data = input + (long)off * OBS_SIZE, .shape = {n, OBS_SIZE}};
         Float act_b = puf_slice(rollouts.actions,      t, sub, n);
         Prec lp_b   = puf_slice(rollouts.logprobs,     t, sub, n);
         Prec val_b  = puf_slice(rollouts.values,       t, sub, n);
-        Prec mask_b = puf_slice(rollouts.action_mask,  t, sub, n);
 
         // Per-policy state is compact (n agents); local index 0..n-1.
         zero_term_state<<<grid_size(n*32), BLOCK_SIZE, 0, stream>>>(
@@ -879,8 +940,14 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
             act_b.data, env->actions.data + (long)sub * act_cols,
             lp_b.data, val_b.data,
             pufferl->rng_states[buf] + off,
-            mask_b.data, mask_stride);
+            mask_slice.data + (long)off * mask_size, mask_stride);
     }
+#if PUF_PACKED_MASK
+    int packed = rollouts.action_mask.shape[2];
+    pack_action_mask<<<grid_size(block_size * packed), BLOCK_SIZE, 0, stream>>>(
+        rollouts.action_mask.data + ((long)t * hypers->total_agents + start) * packed,
+        mask_slice.data, block_size, mask_size);
+#endif
 }
 
 void pufferl_forward(PuffeRL* pufferl, int buf, int t, cudaStream_t stream) {
@@ -1486,7 +1553,6 @@ static void prepare_epoch(PuffeRL* pufferl, RolloutBuf src, int slot,
 
     int T = src.observations.shape[0];
     int B = src.observations.shape[1];
-    int obs_size = (int)src.observations.shape[2];
     int num_atns = (int)src.actions.shape[2];
     int mask_c = src.action_mask.shape[2];
     const int* perm = pufferl->d_perm;
@@ -1494,7 +1560,12 @@ static void prepare_epoch(PuffeRL* pufferl, RolloutBuf src, int slot,
         dim3 grid(grid_size(B * C), T);
         transpose_102<<<grid, BLOCK_SIZE, 0, stream>>>(dst, s, perm, B, C);
     };
-    launch_transpose(rollouts->observations.data, src.observations.data, obs_size);
+    if (sizeof(obs_t) == 1) {
+        launch_transpose(rollouts->observations.data, src.observations.data, OBS_SIZE);
+    } else {
+        launch_transpose((precision_t*)rollouts->observations.data,
+            (precision_t*)src.observations.data, OBS_SIZE);
+    }
     launch_transpose(rollouts->actions.data, src.actions.data, num_atns);
     launch_transpose(rollouts->logprobs.data, src.logprobs.data, 1);
     launch_transpose(rollouts->rewards.data, src.rewards.data, 1);
@@ -1544,13 +1615,28 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
     for (int mb = 0; mb < total_minibatches; ++mb) {
         int dest_off = (mb * mb_segs) % n_rows;
         TrainGraph graph = pufferl->train_buf;
-        graph.mb_obs = slice_rows(rollouts->observations, dest_off, Nmb);
+        Byte obs = rollouts->observations;
+        unsigned char* input = obs.data + (long)dest_off * Tmb * obs.shape[2];
+        if (sizeof(obs_t) == 1) {
+            int n = Nmb * Tmb * OBS_SIZE;
+            cast<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(graph.mb_obs.data, input, n);
+        } else {
+            graph.mb_obs = {.data = (precision_t*)input, .shape = {Nmb, Tmb, OBS_SIZE}};
+        }
         graph.mb_actions = slice_rows(rollouts->actions, dest_off, Nmb);
         graph.mb_logprobs = slice_rows(rollouts->logprobs, dest_off, Nmb);
         graph.mb_terminals = slice_rows(rollouts->terminals, dest_off, Nmb);
         graph.mb_rewards = slice_rows(rollouts->rewards, dest_off, Nmb);
         graph.mb_values = slice_rows(rollouts->values, dest_off, Nmb);
+#if PUF_PACKED_MASK
+        int width = graph.mb_action_mask.shape[2];
+        Byte bits = rollouts->action_mask;
+        unpack_action_mask<<<grid_size(Nmb * Tmb * width), BLOCK_SIZE, 0, stream>>>(
+            graph.mb_action_mask.data, bits.data + (long)dest_off * Tmb * bits.shape[2],
+            Nmb * Tmb, width);
+#else
         graph.mb_action_mask = slice_rows(rollouts->action_mask, dest_off, Nmb);
+#endif
         graph.mb_state = pufferl->train_state;
         DecoderWeights* dw_train = (DecoderWeights*)primary->weights.decoder;
         Prec p_logstd = {};
@@ -2051,7 +2137,21 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
             .shape = {async_slots, num_layers, total_agents, hidden_size}};
         alloc_register(acts, &pufferl->rollouts.initial_states);
     }
-    register_train_buffers(pufferl->train_buf, acts, minibatch_segments, horizon);
+    TrainGraph* graph = &pufferl->train_buf;
+    register_train_buffers(*graph, acts, minibatch_segments, horizon);
+    if (sizeof(obs_t) == 1) {
+        pufferl->sampling_obs = {.shape = {total_agents, input_size}};
+        graph->mb_obs = {.shape = {minibatch_segments, horizon, input_size}};
+        alloc_register(acts, &pufferl->sampling_obs);
+        alloc_register(acts, &graph->mb_obs);
+    }
+#if PUF_PACKED_MASK
+    assert(!is_continuous);
+    pufferl->sampling_mask = {.shape = {total_agents, act_n}};
+    graph->mb_action_mask = {.shape = {minibatch_segments, horizon, act_n}};
+    alloc_register(acts, &pufferl->sampling_mask);
+    alloc_register(acts, &graph->mb_action_mask);
+#endif
     register_rollout_buffers(&pufferl->train_rollouts,
         acts, total_agents, horizon, input_size, num_action_heads, act_n);
     register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,

@@ -760,7 +760,7 @@ static void rnd_update(Rnd* c, int* step, float* p, const float* g,
 }
 
 static void rnd_inputs(
-        Rnd* c, const precision_t* obs, const int* kept_idx, int n,
+        Rnd* c, const unsigned char* obs, const int* kept_idx, int n,
         cudaStream_t s) {
     custom_rnd_features(c->X, obs, kept_idx, n, s);
     rnd_whiten<<<rnd_grid((long)n * c->D), BLOCK_SIZE, 0, s>>>(
@@ -791,8 +791,8 @@ static void rnd_forward(Rnd* c, int n, cudaStream_t s) {
 static void rnd_train_epoch(Rnd* c, RolloutBuf* r, int rows, const int* perm, cudaStream_t s) {
     assert(r->observations.shape[1] == c->T);
     assert(rows == c->rows && r->observations.shape[0] == c->rows_cap);
-    const precision_t* obs = r->observations.data;
-    int obs_size = r->observations.shape[2];
+    const unsigned char* obs = r->observations.data;
+    int obs_bytes = r->observations.shape[2];
     int D = c->D, H = c->H, F = c->F;
     int n = rows * c->T, size = c->R * c->T;
     // Only nonempty chunks advance the hash and Adam. train_impl synchronizes
@@ -823,7 +823,7 @@ static void rnd_train_epoch(Rnd* c, RolloutBuf* r, int rows, const int* perm, cu
     dim3 grid(rnd_grid(D), RND_SLICES);
     for (int j = 0; j < c->chunks; j++) {
         int base = j * size, count = min(size, n - base);
-        custom_rnd_features(c->X, obs + (long)base * obs_size, NULL, count, s);
+        custom_rnd_features(c->X, obs + (long)base * obs_bytes, NULL, count, s);
         if (j == 0) {
             rnd_set_shift<<<rnd_grid(D), BLOCK_SIZE, 0, s>>>(
                 c->shift, c->X, c->obs_mean, c->obs_count, D);
@@ -852,7 +852,7 @@ static void rnd_train_epoch(Rnd* c, RolloutBuf* r, int rows, const int* perm, cu
         int rc = rows - r0 < c->R ? rows - r0 : c->R;
         long base = (long)r0 * c->T;
         int cn = rc * c->T;
-        rnd_inputs(c, r->observations.data + base * obs_size, NULL, cn, s);
+        rnd_inputs(c, r->observations.data + base * obs_bytes, NULL, cn, s);
         rnd_forward(c, cn, s);
         rnd_state_err<<<rnd_grid((long)cn * 32), BLOCK_SIZE, 0, s>>>(
             c->Pout, c->Tout, c->err, cn, c->F);
@@ -882,7 +882,7 @@ static void rnd_train_epoch(Rnd* c, RolloutBuf* r, int rows, const int* perm, cu
             continue;
         }
         const int* kptr = c->keep < 1.0f ? c->kept_idx + chunk.offset : NULL;
-        const precision_t* input = kptr ? obs : obs + (long)j * size * obs_size;
+        const unsigned char* input = kptr ? obs : obs + (long)j * size * obs_bytes;
         float* P = c->params;
         float* G = c->grads;
         rnd_inputs(c, input, kptr, k, s);

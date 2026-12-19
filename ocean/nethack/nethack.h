@@ -50,6 +50,7 @@ extern void nle_identity(nle_ctx_t*, int*, int*, int*, int*);
 #include "netlib.h"
 
 #define OBS_SIZE NETHACK_OBS_SIZE
+#define PUF_PACKED_MASK 1
 #define NUM_ATNS 20
 #define ACT_SIZES {NETHACK_NUM_ACTIONS, \
     NETHACK_INV_SLOTS, NETHACK_INV_SLOTS, NETHACK_INV_SLOTS, NETHACK_INV_SLOTS, \
