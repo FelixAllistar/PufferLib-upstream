@@ -333,7 +333,7 @@ typedef struct {
     int gpu_id;
     int num_threads;
     int seed;
-    int rnd;
+    int rnd, rnd_arch;
     float rnd_scale, rnd_lr, rnd_gamma, rnd_keep, rnd_grad_clip, rnd_reward_clip;
     int rnd_hidden, rnd_features, rnd_normalize, rnd_rows, rnd_episodic;
 } Hypers;
@@ -1536,14 +1536,6 @@ __global__ void puf_stamp(unsigned long long* dst) {
 
 #include "rnd.cu"
 
-static inline const precision_t* puf_decoder_saved_input(void* dec_activs) {
-#ifdef PUFFER_NETHACK
-    return ((NethackDecoderActivations*)dec_activs)->saved_input.data;
-#else
-    return ((DecoderActivations*)dec_activs)->saved_input.data;
-#endif
-}
-
 static void prepare_epoch(PuffeRL* pufferl, RolloutBuf src, int slot,
         cudaStream_t stream) {
     Hypers* hypers = &pufferl->hypers;
@@ -1657,10 +1649,11 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             hypers->vtrace_rho_clip, hypers->vtrace_c_clip, Nmb, Tmb);
         graph.mb_returns = graph.mb_gae_v;
         if (pufferl->rnd) {
-            rnd_value_advantage(pufferl->rnd,
-                puf_decoder_saved_input(pufferl->train_activs.decoder),
+            MinGRUActivations* net = (MinGRUActivations*)pufferl->train_activs.network;
+            Prec trunk = net->scan_bufs[hypers->num_layers - 1].out;
+            rnd_value_advantage(pufferl->rnd, trunk.data,
                 graph.mb_terminals.data, hypers->vtrace ? graph.mb_imp.data : NULL,
-                graph.mb_advantages.data, dest_off, Nmb, Tmb, 0,
+                graph.mb_advantages.data, dest_off, Nmb, Tmb,
                 hypers->vtrace_rho_clip, hypers->vtrace_c_clip, stream);
         }
 
@@ -1957,6 +1950,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .num_threads = puf_ini_get(ini, "vec", "num_threads"),
         .seed = puf_ini_get(ini, "base", "seed"),
         .rnd = (int)puf_ini_get(ini, "train", "rnd"),
+        .rnd_arch = (int)puf_ini_get(ini, "train", "rnd_arch"),
         .rnd_scale = (float)puf_ini_get(ini, "train", "rnd_scale"),
         .rnd_lr = (float)puf_ini_get(ini, "train", "rnd_lr"),
         .rnd_gamma = (float)puf_ini_get(ini, "train", "rnd_gamma"),
@@ -2226,12 +2220,9 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     cudaMemset(pufferl->losses, 0, NUM_LOSSES * sizeof(float));
     cudaMemcpy(pufferl->muon.lr, &hypers.lr, sizeof(float), cudaMemcpyHostToDevice);
     cudaMemset(pufferl->muon.mb.data, 0, numel(pufferl->muon.mb.shape) * sizeof(float));
-    if (hypers.rnd) {
-        pufferl->rnd = rnd_create(&pufferl->hypers, input_size,
-            (unsigned)hypers.seed * 7919u, (long)minibatch_segments * horizon,
-            total_agents, total_agents, hypers.hidden_size, 1,
-            pufferl->nccl_comm, pufferl->train_stream);
-    }
+    pufferl->rnd = rnd_create(&pufferl->hypers, input_size,
+        (unsigned)hypers.seed * 7919u, B_TT, total_agents, hypers.hidden_size,
+        pufferl->nccl_comm, pufferl->train_stream);
 
 #ifdef PUFFER_NETHACK
     nethack_policy_init(ini);
@@ -3233,6 +3224,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     }
 
     PuffeRL* pufferl = create_pufferl(ini, ctx);
+    int save_state = pufferl->rnd && ctx->world_size == 1 && !use_selfplay;
+    assert((!puf_ini_get(ini, "base", "resume") || save_state)
+        && "base.resume requires single-process RND training without selfplay");
     Selfplay selfplay = {0};
     if (use_selfplay) {
         char initial_checkpoint[4096];
@@ -3264,6 +3258,30 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         puf_ini_get(ini, "train", "horizon");
     long local_timesteps = total_timesteps / ctx->world_size;
     long train_epochs = local_timesteps / batch_size;
+    char state[4096];
+    snprintf(state, sizeof(state), "%s/state", checkpoint_dir);
+    if (puf_ini_get(ini, "base", "resume")) {
+        FILE* fp = fopen(state, "rb");
+        assert(fp && "base.resume needs a checkpoint with the same base.run_id");
+        long step = 0;
+        assert(fread(&step, sizeof(step), 1, fp) == 1);
+        assert(step > 0 && step % batch_size == 0 && step / batch_size < train_epochs);
+        Float momentum = pufferl->muon.mb;
+        rnd_read_dev(fp, momentum.data, numel(momentum.shape) * sizeof(float));
+        assert(fgetc(fp) == EOF && !ferror(fp));
+        fclose(fp);
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%016ld.bin", checkpoint_dir, step);
+        pufferl_load_policy(pufferl, 0, path);
+        snprintf(path, sizeof(path), "%s/%016ld.rnd", checkpoint_dir, step);
+        rnd_load(pufferl->rnd, path);
+        // Episodes restart on resume. Discard hidden states from the previous games.
+        rnd_reset_carries(pufferl->rnd);
+        pufferl->epoch = step / batch_size;
+        pufferl->global_step = pufferl->last_log_step = step;
+        fprintf(stderr, "[rnd] resumed step %ld, sample clock %u\n",
+            step, pufferl->rnd->sample_step);
+    }
     long checkpoint_interval = puf_ini_get(ini, "base", "checkpoint_interval");
     char target_key[128];
     sweep_metric_key(ini, target_key, sizeof(target_key));
@@ -3298,7 +3316,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         cudaMalloc(&d_stop_flag, sizeof(int));
     }
 
-    for (long epoch = 0; epoch < train_epochs; epoch++) {
+    for (long epoch = pufferl->epoch; epoch < train_epochs; epoch++) {
         if (pufferl->hypers.async) {
             // Cleanba 2-slot: warmup fills slot 0; then collect into write
             // while training the other slot (exactly one epoch old).
@@ -3343,6 +3361,19 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
                 puf_save_weights(pufferl, saved_checkpoint);
             }
             if (ctx->artifact_owner) {
+                if (save_state) {
+                    // Publish momentum and the step only after both matching files exist.
+                    char path[4096], tmp[4096];
+                    long step = pufferl->global_step;
+                    snprintf(path, sizeof(path), "%s/%016ld.rnd", checkpoint_dir, step);
+                    rnd_save(pufferl->rnd, path);
+                    snprintf(tmp, sizeof(tmp), "%s/state.tmp.%d", checkpoint_dir, getpid());
+                    FILE* fp = fopen(tmp, "wb");
+                    assert(fp && fwrite(&step, sizeof(step), 1, fp) == 1);
+                    Float momentum = pufferl->muon.mb;
+                    rnd_write_dev(fp, momentum.data, numel(momentum.shape) * sizeof(float));
+                    assert(fclose(fp) == 0 && rename(tmp, state) == 0);
+                }
                 snprintf(final_checkpoint, sizeof(final_checkpoint),
                     "%s", saved_checkpoint);
             }
