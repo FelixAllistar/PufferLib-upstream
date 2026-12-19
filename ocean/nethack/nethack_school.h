@@ -1,7 +1,7 @@
 #ifndef NETHACK_SCHOOL_H
 #define NETHACK_SCHOOL_H
 
-// v8 Concurrent-Slot Auto-School for PufferHack (NetHack 3.6.6)
+// v9 Concurrent-Slot Auto-School for PufferHack (NetHack 3.6.6)
 // Zero human demos, zero hidden-state carry on restore, hard concurrent slot cap
 // K = floor(total_envs * min(1, M) / 3) driven strictly by normal-game failure mass M.
 // Uses PufferHack's native in-memory ph_ckpt_save_into / ph_ckpt_load / ph_set_seed.
@@ -41,9 +41,17 @@ typedef struct {
     int min_ac;
     int special_seen;
     unsigned long long floors_bits[16];
+    unsigned char visited[NH_GRID]; // Scout credit on the starting floor
 } NhSchoolSnap;
 
+enum { NH_CLEAN, NH_BURST, NH_ARRIVAL, NH_STARTS };
+
 typedef struct {
+    uint64_t attempts, wins;
+} NhSchoolResults;
+
+typedef struct {
+    NhSchoolResults results[NH_SCH_STAGES][NH_STARTS];
     float share;            // -1.0 = auto (M / 3), else fixed fraction in [0, 1]
     int max_snaps;          // global cap on live snapshots (memory bounded)
     int total_envs;         // registered worker envs
@@ -52,7 +60,7 @@ typedef struct {
     int active_per_stage[NH_SCH_STAGES];
     NhSchoolSnap* snaps;
 
-    // Per-stage normal-game tracking (drives v8 failure mass M)
+    // Per-stage normal-game tracking (drives v9 failure mass M)
     double mass[NH_SCH_STAGES];
     int filled[NH_SCH_STAGES];
     uint64_t norm_episodes;
@@ -118,7 +126,7 @@ static void nh_school_configure(float share, int max_steps, float reseed_prob, i
         if (!s->snaps) abort();
         s->rng = 0xD1B54A32D192ED03ULL;
         s->next_log_steps = 500000;
-        fprintf(stderr, "[nethack/school] v8 enabled share=%.2f max_steps=%d "
+        fprintf(stderr, "[nethack/school] v9 enabled share=%.2f max_steps=%d "
                 "reseed=%.2f max_snaps=%d stages=%d buckets=%d\n",
                 share, max_steps, reseed_prob, s->max_snaps, NH_SCH_STAGES, NH_SCH_BUCKETS);
     }
@@ -173,17 +181,23 @@ static double nh_school_target(const NhSchool* s, double M) {
 
 // A failed load, forced reset or close releases its original charge without
 // inventing an episode. Replacement during play invalidates only slot credit.
-static void nh_school_release(int stage, int idx, uint64_t gen, int completed, int advanced) {
+static void nh_school_release(Nethack* env, int completed) {
+    int stage = env->prac_start_stage;
     NhSchool* s = &g_nh_school;
     pthread_mutex_lock(&nh_school_mu);
     assert(s->active_practice > 0 && s->active_per_stage[stage] > 0);
+    env->in_practice = 0;
     s->active_practice--;
     s->active_per_stage[stage]--;
     if (completed) {
+        int advanced = env->stats.max_depth > env->prac_start_max_depth;
+        NhSchoolResults* r = &s->results[stage][env->prac_start_kind];
+        r->attempts++;
+        r->wins += advanced;
         s->prac_episodes++;
         s->prac_advances += advanced;
-        NhSchoolSnap* snap = &s->snaps[idx];
-        if (snap->gen == gen) {
+        NhSchoolSnap* snap = &s->snaps[env->prac_snap_idx];
+        if (snap->gen == env->prac_snap_gen) {
             snap->visits++;
             snap->wins += advanced;
         }
@@ -224,16 +238,10 @@ static int nh_school_slot(NhSchool* s, int stage, int arrival) {
     return victim;
 }
 
-static void nh_school_save_snap(ph_game* game, int stage, int bucket, int is_arrival,
-                                long prev_score, long prev_exp, long prev_gold, long start_gold,
-                                int max_depth, int max_xp, int min_ac, int special_seen,
-                                const unsigned long long floors_bits[16]) {
-    // Serialize outside mutex into a scratch buffer, then swap into pool under mutex
-    void* tmp_buf = NULL;
-    size_t tmp_cap = 0;
-    size_t len = ph_ckpt_save_into(game, &tmp_buf, &tmp_cap);
-    if (!tmp_buf || len == 0) {
-        if (tmp_buf) ph_ckpt_free(tmp_buf);
+static void nh_school_save_snap(Nethack* env, int stage, int bucket, int is_arrival) {
+    // Serialize privately, then recycle the replaced slot on the next save.
+    size_t len = ph_ckpt_save_into((ph_game*)env->ctx, &env->sch_buf, &env->sch_cap);
+    if (!len) {
         return;
     }
 
@@ -241,40 +249,54 @@ static void nh_school_save_snap(ph_game* game, int stage, int bucket, int is_arr
     int slot = nh_school_slot(&g_nh_school, stage, is_arrival);
     if (slot < 0) {
         pthread_mutex_unlock(&nh_school_mu);
-        ph_ckpt_free(tmp_buf);
         return;
     }
     NhSchoolSnap* dst = &g_nh_school.snaps[slot];
     void* retired = dst->buf;
+    size_t capacity = dst->cap;
     dst->gen = ++g_nh_school.saves;
-    dst->buf = tmp_buf;
+    dst->buf = env->sch_buf;
     dst->len = len;
-    dst->cap = tmp_cap;
+    dst->cap = env->sch_cap;
+    env->sch_buf = retired;
+    env->sch_cap = capacity;
     dst->stage = stage;
     dst->bucket = bucket;
     dst->is_arrival = is_arrival;
     dst->visits = 0;
     dst->wins = 0;
-    dst->prev_score = prev_score;
-    dst->prev_exp = prev_exp;
-    dst->prev_gold = prev_gold;
-    dst->start_gold = start_gold;
-    dst->max_depth = max_depth;
-    dst->max_xp = max_xp;
-    dst->min_ac = min_ac;
-    dst->special_seen = special_seen;
-    memcpy(dst->floors_bits, floors_bits, sizeof(dst->floors_bits));
+    dst->prev_score = env->prev_score;
+    dst->prev_exp = env->prev_exp;
+    dst->prev_gold = env->prev_gold;
+    dst->start_gold = env->start_gold;
+    dst->max_depth = env->stats.max_depth;
+    dst->max_xp = env->stats.max_xp;
+    dst->min_ac = env->stats.min_ac;
+    dst->special_seen = env->special_seen;
+    memcpy(dst->floors_bits, env->stats.floors_bits, sizeof(dst->floors_bits));
+    memset(dst->visited, 0, NH_GRID);
+    for (int i = 0; i < env->stats.n_visited_floors; i++) {
+        if (env->stats.visited_key[i] == env->prev_floor) {
+            memcpy(dst->visited, env->stats.visited[i], NH_GRID);
+            break;
+        }
+    }
     pthread_mutex_unlock(&nh_school_mu);
-    if (retired) ph_ckpt_free(retired);
 }
 
-// Try to claim a practice slot and copy out a chosen snapshot into caller's scratch buffer.
-// Returns snap_idx (>=0) if practice was granted, or -1 for a normal Turn-1 episode.
-static int nh_school_try_claim(NhSchoolSnap* out_meta, void** out_buf, size_t* out_cap) {
+// Only clean bucket outcomes estimate failure. Use the conservative prior
+// until there are 16 completed attempts on this stage.
+static double nh_school_burst_probability(const NhSchoolResults* r) {
+    double fail = r->attempts < 16 ? 1.0 : 1.0 - (double)r->wins / r->attempts;
+    return 0.5 * fail * fail;
+}
+
+// Claim under the archive lock. The caller owns a private copy for rollback.
+static int nh_school_try_claim(Nethack* env, NhSchoolSnap* meta) {
     pthread_mutex_lock(&nh_school_mu);
     if (g_nh_school.n_snaps == 0) {
         pthread_mutex_unlock(&nh_school_mu);
-        return -1;
+        return 0;
     }
     double weights[NH_SCH_STAGES];
     double M = nh_school_compute_mass(&g_nh_school, weights);
@@ -293,7 +315,7 @@ static int nh_school_try_claim(NhSchoolSnap* out_meta, void** out_buf, size_t* o
     }
     if (chosen_stage < 0) {
         pthread_mutex_unlock(&nh_school_mu);
-        return -1;
+        return 0;
     }
 
     int best = -1;
@@ -309,27 +331,39 @@ static int nh_school_try_claim(NhSchoolSnap* out_meta, void** out_buf, size_t* o
     }
     if (best < 0) {
         pthread_mutex_unlock(&nh_school_mu);
-        return -1;
+        return 0;
     }
 
     NhSchoolSnap* src = &g_nh_school.snaps[best];
-    if (*out_cap < src->len) {
-        void* nb = realloc(*out_buf, src->len);
+    if (env->sch_cap < src->len) {
+        void* nb = realloc(env->sch_buf, src->len);
         if (!nb) {
             pthread_mutex_unlock(&nh_school_mu);
-            return -1;
+            return 0;
         }
-        *out_buf = nb;
-        *out_cap = src->len;
+        env->sch_buf = nb;
+        env->sch_cap = src->len;
     }
-    memcpy(*out_buf, src->buf, src->len);
-    *out_meta = *src;
-    out_meta->buf = *out_buf;
+    memcpy(env->sch_buf, src->buf, src->len);
+    *meta = *src;
+    meta->buf = env->sch_buf;
+    env->in_practice = 1;
+    env->prac_snap_idx = best;
+    env->prac_start_stage = chosen_stage;
+    env->prac_start_max_depth = meta->max_depth;
+    env->prac_snap_gen = meta->gen;
+    env->prac_start_kind = meta->is_arrival ? NH_ARRIVAL : NH_CLEAN;
+    if (!meta->is_arrival && env->pool_burst > 0) {
+        NhSchoolResults* clean = &g_nh_school.results[chosen_stage][NH_CLEAN];
+        if (nh_sch_randf(&g_nh_school) < nh_school_burst_probability(clean)) {
+            env->prac_start_kind = NH_BURST;
+        }
+    }
     g_nh_school.active_practice++;
     g_nh_school.active_per_stage[chosen_stage]++;
     g_nh_school.loads++;
     pthread_mutex_unlock(&nh_school_mu);
-    return best;
+    return 1;
 }
 
 // Log raw depth reached during play, excluding inherited high-water marks.

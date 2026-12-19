@@ -28,6 +28,7 @@ extern "C" {
 extern nle_ctx_t* nle_start(nle_obs*, FILE*, nle_settings*);
 extern nle_ctx_t* nle_step(nle_ctx_t*, nle_obs*);
 extern nle_ctx_t* nle_obs_refresh(nle_ctx_t*, nle_obs*);
+extern signed char nle_at_command(void);
 extern int nle_path_drain(nle_ctx_t*, short*, int);
 extern long nle_shop_price(nle_ctx_t*);
 extern int nle_terrain_underfoot(nle_ctx_t*);
@@ -135,13 +136,14 @@ struct Env {
     float ac_coef;       // monotonic best-AC improvement reward
     float special_coef;  // one-shot special-level milestone reward (Mines/Sokoban/Medusa/Castle/Gehennom)
 
-    // v8 auto-school state (zero overhead when pool == 0)
+    // v9 auto-school state (zero overhead when pool == 0)
     int pool;
     int pool_max_steps;
     int pool_burst;
     float pool_reseed_prob;
     uint8_t in_practice;
     uint8_t prac_start_stage;
+    uint8_t prac_start_kind;
     uint8_t cur_stage;
     int prac_snap_idx;
     int prac_start_max_depth;
@@ -806,14 +808,7 @@ static void nethack_add_log(Nethack* env, int how) { // how: nle how_done, -1 = 
 
 }
 
-static void nethack_end_practice(Nethack* env, int completed) {
-    int advanced = completed && env->stats.max_depth > env->prac_start_max_depth;
-    nh_school_release(env->prac_start_stage, env->prac_snap_idx, env->prac_snap_gen,
-                      completed, advanced);
-    env->in_practice = 0;
-}
-
-static void nethack_do_reset(Nethack* env) {
+static void nethack_start_game(Nethack* env) {
     if (env->ctx != NULL) {
         nle_end(env->ctx);
         env->ctx = NULL;
@@ -822,8 +817,6 @@ static void nethack_do_reset(Nethack* env) {
     nethack_bind_obs(env);
     env->obs.how_done = -2; // only really_done() sets it
 
-    // seed advance
-    env->seed = env->seed * 6364136223846793005UL + 1442695040888963407UL;
     // engine-random character per reset; identity read back after start.
     // Demo NH_ROLE sets nethack_options_override; keep it across deaths.
     if (nethack_options_override) {
@@ -850,13 +843,6 @@ static void nethack_do_reset(Nethack* env) {
     env->ctx = nle_start(&env->obs, NULL, &env->settings);
 
     nethack_drain_prompts(env);
-    {
-        int r = 0, rc = 0, g = 0, a = 0;
-        nle_identity(env->ctx, &r, &rc, &g, &a);
-        env->role_idx = (r >= 0 && r < 13) ? r : 0;
-        env->race_idx = (rc >= 0 && rc < 5) ? rc : 0;
-        env->gend_idx = (g == 1) ? 1 : 0;
-    }
     nle_obs_refresh(env->ctx, &env->obs); // full fill: prev_* seeds read blstats
     if (nethack_msg_tap) nethack_msg_tap(env); // welcome arrives pre-step
 
@@ -870,7 +856,6 @@ static void nethack_do_reset(Nethack* env) {
     short scratch[2 * NETHACK_PATH_MAX]; // discard boot-walk residue
     nle_path_drain(env->ctx, scratch, NETHACK_PATH_MAX);
     env->prev_floor = (unsigned)(env->blstats[NLE_BL_DNUM] << 8 | env->blstats[NLE_BL_DLEVEL]);
-    env->disc0 = nle_discoveries(env->ctx);
     env->engid_tested = 0;
     env->enh_ready = 0;
     env->cant_hold = 0; env->cant_hold_t = 0;
@@ -882,71 +867,7 @@ static void nethack_do_reset(Nethack* env) {
     env->stats.max_xp = (int)env->blstats[NLE_BL_XP];
     env->stats.min_ac = (int)env->blstats[NLE_BL_AC];
     env->stats.last_ac = (int)env->blstats[NLE_BL_AC];
-    if (env->special_coef > 0.0f)
-        env->special_seen = ph_special_level((ph_game*)env->ctx);
-
-    if (env->pool) {
-        if (env->in_practice) nethack_end_practice(env, 0); // forced reset
-        env->cur_stage = nh_sch_stage_of(env->prev_depth);
-        env->stage_steps = 0;
-        env->stages_seen = 1u << env->cur_stage;
-        NhSchoolSnap meta;
-        int sidx = nh_school_try_claim(&meta, &env->sch_buf, &env->sch_cap);
-        if (sidx >= 0) {
-            int rc = ph_ckpt_load((ph_game*)env->ctx, env->sch_buf, meta.len);
-            if (rc == 0) {
-                if (env->pool_reseed_prob > 0.0f &&
-                    ((float)((env->seed >> 40) & 0xFFFFFFu) / 16777216.0f) < env->pool_reseed_prob) {
-                    unsigned long cseed = env->seed ^ 0xA24BAED4963EE407ULL;
-                    ph_set_seed((ph_game*)env->ctx, cseed, cseed ^ 0x9E3779B97F4A7C15ULL, 0, cseed);
-                }
-                int burst_dead = 0;
-                if (env->pool_burst > 0) {
-                    static const char kBurstDirs[8] = {'k','u','l','n','j','b','h','y'};
-                    unsigned long bs = env->seed ^ (meta.gen * 0x9E3779B97F4A7C15ULL) ^ 0xD1B54A32D192ED03ULL;
-                    bs ^= bs >> 30; bs *= 0xBF58476D1CE4E5B9ULL; bs ^= bs >> 27;
-                    int nb = 1 + (int)(bs % (unsigned long)env->pool_burst);
-                    for (int bi = 0; bi < nb && !env->obs.done; bi++) {
-                        bs = bs * 6364136223846793005ULL + 1442695040888963407ULL;
-                        nethack_send_key(env, kBurstDirs[(bs >> 56) & 7u]);
-                    }
-                    burst_dead = env->obs.done ? 1 : 0;
-                }
-                if (burst_dead) {
-                    // Burst killed the agent; restore the un-bursted snapshot cleanly.
-                    ph_ckpt_load((ph_game*)env->ctx, env->sch_buf, meta.len);
-                    burst_dead = 0;
-                }
-                {
-                nle_obs_refresh(env->ctx, &env->obs);
-                env->in_practice = 1;
-                env->prac_snap_idx = sidx;
-                env->prac_start_stage = meta.stage;
-                env->prac_start_max_depth = meta.max_depth;
-                env->prac_snap_gen = meta.gen;
-                env->cur_stage = meta.stage;
-                env->prev_score = meta.prev_score;
-                env->prev_exp = meta.prev_exp;
-                env->prev_gold = meta.prev_gold;
-                env->start_gold = meta.start_gold;
-                env->prev_depth = (int)env->blstats[NLE_BL_DEPTH];
-                env->prev_time = env->blstats[NLE_BL_TIME];
-                env->prev_floor = (unsigned)(env->blstats[NLE_BL_DNUM] << 8 | env->blstats[NLE_BL_DLEVEL]);
-                env->stats.max_depth = meta.max_depth;
-                env->stats.max_xp = meta.max_xp;
-                env->stats.min_ac = meta.min_ac;
-                env->stats.last_ac = (int)env->blstats[NLE_BL_AC];
-                env->special_seen = meta.special_seen;
-                memcpy(env->stats.floors_bits, meta.floors_bits, sizeof(meta.floors_bits));
-                short ps[2 * NETHACK_PATH_MAX];
-                nle_path_drain(env->ctx, ps, NETHACK_PATH_MAX);
-                }
-            } else {
-                nh_school_release(meta.stage, sidx, meta.gen, 0, 0);
-            }
-        }
-    }
-    nethack_pack_obs(env);
+    env->special_seen = env->special_coef > 0 ? ph_special_level((ph_game*)env->ctx) : 0;
 }
 
 void puf_reset(Nethack* env) {
@@ -1094,6 +1015,121 @@ static float nethack_reward(Nethack* env) {
     }
 
     return r;
+}
+
+// A fresh observation selects the thread-local engine context for nle_at_command.
+static int nethack_burst_ready(Nethack* env) {
+    return !env->obs.done && env->obs.in_normal_game && nle_at_command()
+        && !env->misc[NETHACK_MISC_YN] && !env->misc[NETHACK_MISC_GETLIN]
+        && !env->misc[NETHACK_MISC_XWAIT] && !nethack_msg_is_prompt(env)
+        && !(env->internal[6] & 4) && env->blstats[NLE_BL_HP] > 0;
+}
+
+static int nethack_burst(Nethack* env) {
+    unsigned rng = env->seed ^ (env->seed >> 32) ^ env->prac_snap_gen;
+    int steps = 1 + rand_r(&rng) % env->pool_burst;
+    long* bl = env->blstats;
+    long depth = bl[NLE_BL_DEPTH], branch = bl[NLE_BL_DNUM], level = bl[NLE_BL_DLEVEL];
+    if (!nethack_burst_ready(env)) {
+        return 0;
+    }
+    for (int i = 0; i < steps; i++) {
+        int moves[NETHACK_NUM_DIRS], n = 0;
+        int door = nle_terrain_underfoot(env->ctx) - NETHACK_GLYPH_CMAP_OFF;
+        for (int d = 0; d < NETHACK_NUM_DIRS; d++) {
+            int x = bl[NLE_BL_X] + NETHACK_DIR_DX[d], y = bl[NLE_BL_Y] + NETHACK_DIR_DY[d];
+            if ((unsigned)x >= NH_COLS || (unsigned)y >= NH_ROWS) {
+                continue;
+            }
+            // Only unoccupied floor, corridors and open doors. No diagonal door moves.
+            int tile = env->glyphs[y * NH_COLS + x] - NETHACK_GLYPH_CMAP_OFF;
+            int open = tile >= 12 && tile <= 14;
+            if (d >= 4 && (open || (door >= 12 && door <= 14))) {
+                continue;
+            }
+            if (open || (tile >= 19 && tile <= 22)) {
+                moves[n++] = d;
+            }
+        }
+        if (!n) {
+            return 0;
+        }
+        int d = moves[rand_r(&rng) % n];
+        int x = bl[NLE_BL_X] + NETHACK_DIR_DX[d], y = bl[NLE_BL_Y] + NETHACK_DIR_DY[d];
+        nethack_send_key(env, NETHACK_DIR_KEYS[d]);
+        if (env->obs.done || !nle_obs_refresh(env->ctx, &env->obs)
+            || !nethack_burst_ready(env) || bl[NLE_BL_DEPTH] != depth
+            || bl[NLE_BL_DNUM] != branch || bl[NLE_BL_DLEVEL] != level
+            || bl[NLE_BL_X] != x || bl[NLE_BL_Y] != y) {
+            return 0;
+        }
+        // Consume path, counters and high-water marks without paying any reward.
+        nethack_reward(env);
+        nethack_tile_claim(env, branch, level, x, y);
+    }
+    return 1;
+}
+
+static void nethack_do_reset(Nethack* env) {
+    if (env->in_practice) {
+        nh_school_release(env, 0);
+    }
+    env->seed = env->seed * 6364136223846793005UL + 1442695040888963407UL;
+    nethack_start_game(env);
+    NhSchoolSnap meta;
+    if (env->pool && nh_school_try_claim(env, &meta)) {
+        for (;;) {
+            ph_game* game = (ph_game*)env->ctx;
+            if (ph_ckpt_load(game, meta.buf, meta.len)) {
+                nh_school_release(env, 0);
+                nethack_start_game(env);
+                break;
+            }
+            if ((env->seed >> 40) * (1.0 / 16777216.0) < env->pool_reseed_prob) {
+                unsigned long seed = env->seed ^ 0xA24BAED4963EE407ULL;
+                ph_set_seed(game, seed, seed ^ 0x9E3779B97F4A7C15ULL, 0, seed);
+            }
+            nle_obs_refresh(env->ctx, &env->obs);
+            long* bl = env->blstats;
+            env->prev_score = meta.prev_score;
+            env->prev_exp = meta.prev_exp;
+            env->prev_gold = meta.prev_gold;
+            env->start_gold = meta.start_gold;
+            env->prev_depth = bl[NLE_BL_DEPTH];
+            env->prev_time = bl[NLE_BL_TIME];
+            env->prev_floor = bl[NLE_BL_DNUM] << 8 | bl[NLE_BL_DLEVEL];
+            env->stats.max_depth = meta.max_depth;
+            env->stats.max_xp = meta.max_xp;
+            env->stats.min_ac = meta.min_ac;
+            env->stats.last_ac = bl[NLE_BL_AC];
+            env->special_seen = meta.special_seen;
+            memcpy(env->stats.floors_bits, meta.floors_bits, sizeof(meta.floors_bits));
+            env->stats.n_visited_floors = 1;
+            env->stats.visited_key[0] = env->prev_floor;
+            memcpy(env->stats.visited[0], meta.visited, NH_GRID);
+            short path[2 * NETHACK_PATH_MAX];
+            nle_path_drain(env->ctx, path, NETHACK_PATH_MAX);
+            if (env->prac_start_kind != NH_BURST || nethack_burst(env)) {
+                break;
+            }
+            // A dead game or pending prompt cannot accept ph_ckpt_load.
+            env->prac_start_kind = NH_CLEAN;
+            nethack_start_game(env);
+        }
+    }
+    if (env->pool) {
+        env->cur_stage = nh_sch_stage_of(env->prev_depth);
+        env->stage_steps = 0;
+        env->stages_seen = 1u << env->cur_stage;
+    }
+    int role, race, gender, align;
+    nle_identity(env->ctx, &role, &race, &gender, &align);
+    env->role_idx = (unsigned)role < 13 ? role : 0;
+    env->race_idx = (unsigned)race < 5 ? race : 0;
+    env->gend_idx = gender == 1;
+    env->disc0 = nle_discoveries(env->ctx);
+    env->stall_ctr = 0;
+    nethack_pack_obs(env);
 }
 
 // stepping
@@ -1318,17 +1354,14 @@ void puf_step(Nethack* env) {
                         (int)env->blstats[NLE_BL_HUNGER], (int)env->blstats[NLE_BL_XP],
                         ph_special_level((ph_game*)env->ctx),
                         (int)env->blstats[NLE_BL_X], (int)env->blstats[NLE_BL_Y]);
-                nh_school_save_snap((ph_game*)env->ctx, st, b, arrival,
-                        env->prev_score, env->prev_exp, env->prev_gold, env->start_gold,
-                        env->stats.max_depth, env->stats.max_xp, env->stats.min_ac,
-                        env->special_seen, env->stats.floors_bits);
+                nh_school_save_snap(env, st, b, arrival);
             }
         }
     }
 
     if (done) {
         if (env->in_practice) {
-            nethack_end_practice(env, 1);
+            nh_school_release(env, 1);
         } else {
             nethack_add_log(env, env->obs.done ? env->obs.how_done : -1);
             if (env->pool)
@@ -1348,7 +1381,9 @@ void puf_close(Nethack* env) {
         env->ctx = NULL;
     }
     if (env->pool) {
-        if (env->in_practice) nethack_end_practice(env, 0);
+        if (env->in_practice) {
+            nh_school_release(env, 0);
+        }
         nh_school_unregister();
         free(env->sch_buf);
         env->sch_buf = NULL;
