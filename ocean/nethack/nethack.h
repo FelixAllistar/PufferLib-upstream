@@ -17,6 +17,7 @@
 #include <signal.h>
 #include "fs.h"
 typedef unsigned char obs_t;
+#define PUF_HAS_EVAL_CAPTURE
 #include "pufferenv.h"
 
 // nletypes.h, not nle.h: nle.h's `settings` macro would rewrite env->settings
@@ -1412,6 +1413,76 @@ void puf_render(Nethack* env) {
                env->spell_levs[0], env->spell_fails[0], env->n_spells);
     printf("Msg: %.*s\n", NLE_MESSAGE_SIZE, env->message);
     fflush(stdout);
+}
+
+static unsigned char nethack_eval_colors[NH_GRID];
+
+int puf_eval_capture(Env* env, uint8_t* dst, int max_bytes,
+        int* w, int* h, int* pixfmt) {
+    int total = NLE_TERM_CO * NLE_TERM_LI * 4;
+    if (max_bytes < total || !env || !dst) {
+        return 0;
+    }
+    if (!nethack_want_chars || env->obs.chars != env->chars
+            || env->obs.colors != nethack_eval_colors) {
+        nethack_want_chars = 1;
+        env->obs.chars = env->chars;
+        env->obs.colors = nethack_eval_colors;
+        if (env->ctx && !env->obs.done) {
+            nle_obs_refresh(env->ctx, &env->obs);
+        }
+    }
+    memset(dst, 0, (size_t)total);
+    for (int c = 0; c < NLE_TERM_CO; c++) {
+        unsigned char ch = (c < NLE_MESSAGE_SIZE) ? env->message[c] : 0;
+        if (!ch) {
+            break;
+        }
+        int off = c * 4;
+        dst[off] = ch;
+        dst[off + 1] = 7;
+    }
+    for (int r = 0; r < NH_ROWS && r + 1 < NLE_TERM_LI; r++) {
+        for (int c = 0; c < NH_COLS && c < NLE_TERM_CO; c++) {
+            int src = r * NH_COLS + c;
+            int off = ((r + 1) * NLE_TERM_CO + c) * 4;
+            unsigned char ch = env->chars[src];
+            unsigned char col = nethack_eval_colors[src] & 15;
+            uint16_t gl = env->glyphs ? (uint16_t)env->glyphs[src] : 0;
+            dst[off] = ch ? ch : ' ';
+            dst[off + 1] = ch ? (col ? col : 7) : 0;
+            dst[off + 2] = (uint8_t)(gl & 0xff);
+            dst[off + 3] = (uint8_t)((gl >> 8) & 0xff);
+        }
+    }
+    char stat[NLE_TERM_CO + 1];
+    int slen = snprintf(stat, sizeof(stat),
+        "HP:%ld(%ld) AC:%ld Dlvl:%ld Au:%ld Xp:%ld/%ld T:%ld Score:%ld",
+        env->blstats[NLE_BL_HP], env->blstats[NLE_BL_HPMAX],
+        env->blstats[NLE_BL_AC], env->blstats[NLE_BL_DEPTH],
+        env->blstats[NLE_BL_GOLD], env->blstats[NLE_BL_XP],
+        env->blstats[NLE_BL_EXP], env->blstats[NLE_BL_TIME],
+        env->blstats[NLE_BL_SCORE]);
+    for (int c = 0; c < slen && c < NLE_TERM_CO; c++) {
+        int off = (22 * NLE_TERM_CO + c) * 4;
+        dst[off] = (unsigned char)stat[c];
+        dst[off + 1] = 7;
+    }
+    if (env->n_spells > 0) {
+        char sp[NLE_TERM_CO + 1];
+        int splen = snprintf(sp, sizeof(sp), "Sp: id%d L%d fail%d%% x%d",
+            env->spell_ids[0], env->spell_levs[0],
+            env->spell_fails[0], env->n_spells);
+        for (int c = 0; c < splen && c < NLE_TERM_CO; c++) {
+            int off = (23 * NLE_TERM_CO + c) * 4;
+            dst[off] = (unsigned char)sp[c];
+            dst[off + 1] = 14;
+        }
+    }
+    *w = NLE_TERM_CO;
+    *h = NLE_TERM_LI;
+    *pixfmt = 3;
+    return total;
 }
 
 void puf_init(Env* env, Dict* kwargs) {
