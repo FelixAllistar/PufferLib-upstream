@@ -29,8 +29,10 @@
 #include <spawn.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -2367,6 +2369,346 @@ static void dash_duration(char* out, size_t n, double sec) {
     }
 }
 
+#define PUF_TEL_MAGIC 0x31465550u
+#define PUF_TEL_BUF 8192
+#define PUF_TEL_INIT_BUF 4096
+#define PUF_TEL_MAX_KEYS 512
+
+typedef struct {
+    uint8_t buf[PUF_TEL_BUF];
+    uint8_t init_buf[PUF_TEL_INIT_BUF];
+    char keys[PUF_TEL_MAX_KEYS][PUF_DICT_MAX_KEY];
+    char spec[512];
+    char env[128];
+    char run_id[128];
+    uint64_t run_hash;
+    uint64_t start_ns;
+    double next_retry;
+    uint32_t seq;
+    int fd, mode, init_len, nkeys;
+} PufTel;
+
+void tel_u16(uint8_t* p, uint16_t v) {
+    memcpy(p, &v, 2);
+}
+void tel_u32(uint8_t* p, uint32_t v) {
+    memcpy(p, &v, 4);
+}
+void tel_u64(uint8_t* p, uint64_t v) {
+    memcpy(p, &v, 8);
+}
+void tel_f32(uint8_t* p, float v) {
+    memcpy(p, &v, 4);
+}
+
+void puf_tel_send_raw(PufTel* t, uint8_t type, uint8_t flags,
+        uint16_t aux, const void* payload, uint32_t len) {
+    uint8_t hdr[16];
+    tel_u32(hdr, PUF_TEL_MAGIC);
+    hdr[4] = type;
+    hdr[5] = flags;
+    tel_u16(hdr + 6, aux);
+    tel_u32(hdr + 8, len);
+    tel_u32(hdr + 12, t->seq++);
+    if (t->fd < 0) {
+        return;
+    }
+    if (t->mode == 1) {
+        struct iovec iov[2];
+        iov[0].iov_base = hdr;
+        iov[0].iov_len = 16;
+        iov[1].iov_base = (void*)payload;
+        iov[1].iov_len = len;
+        struct msghdr msg = {0};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = len ? 2 : 1;
+        if (sendmsg(t->fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL) < 0
+                && (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN
+                    || errno == EBADF || errno == ECONNREFUSED)) {
+            close(t->fd);
+            t->fd = -1;
+            t->next_retry = wall_clock() + 5.0;
+        }
+        return;
+    }
+    const uint8_t* srcs[2] = {hdr, (const uint8_t*)payload};
+    size_t lens[2] = {16, len};
+    for (int s = 0; s < 2; s++) {
+        for (size_t off = 0; off < lens[s];) {
+            ssize_t n = write(t->fd, srcs[s] + off, lens[s] - off);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return;
+            }
+            off += (size_t)n;
+        }
+    }
+}
+
+void puf_tel_send_schema(PufTel* t, int first) {
+    while (first < t->nkeys && t->fd >= 0) {
+        int off = 4, count = 0;
+        while (first + count < t->nkeys) {
+            size_t kl = strlen(t->keys[first + count]);
+            if (off + 2 + (int)kl > PUF_TEL_BUF) {
+                break;
+            }
+            tel_u16(t->buf + off, (uint16_t)kl);
+            memcpy(t->buf + off + 2, t->keys[first + count], kl);
+            off += 2 + (int)kl;
+            count++;
+        }
+        tel_u16(t->buf, (uint16_t)first);
+        tel_u16(t->buf + 2, (uint16_t)count);
+        puf_tel_send_raw(t, 2, 0, (uint16_t)count, t->buf, (uint32_t)off);
+        first += count;
+    }
+}
+
+int puf_tel_ensure(PufTel* t) {
+    if (t->mode == 0) {
+        return 0;
+    }
+    if (t->fd >= 0) {
+        return 1;
+    }
+    if (t->mode != 1 || wall_clock() < t->next_retry) {
+        t->seq++;
+        return 0;
+    }
+    const char* path = t->spec + 5;
+    size_t len = strlen(path);
+    struct sockaddr_un addr = {0};
+    int fd = -1;
+    if (len > 0 && len < sizeof(addr.sun_path)) {
+        fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        addr.sun_family = AF_UNIX;
+        memcpy(addr.sun_path, path, len + 1);
+        if (fd >= 0 && connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0
+                && errno != EINPROGRESS) {
+            close(fd);
+            fd = -1;
+        }
+    }
+    if (fd < 0) {
+        t->next_retry = wall_clock() + 5.0;
+        t->seq++;
+        return 0;
+    }
+    t->fd = fd;
+    puf_tel_send_raw(t, 1, 0, 0, t->init_buf, (uint32_t)t->init_len);
+    puf_tel_send_schema(t, 0);
+    return t->fd >= 0;
+}
+
+void puf_tel_write_frame(PufTel* t, uint8_t type, uint8_t flags,
+        uint16_t aux, const void* payload, uint32_t len) {
+    if (puf_tel_ensure(t)) {
+        puf_tel_send_raw(t, type, flags, aux, payload, len);
+    }
+}
+
+void puf_tel_init(PufTel* t, Ini* ini, const char* spec,
+        const char* env, const char* run_id) {
+    t->fd = -1;
+    t->mode = 0;
+    if (!spec || !spec[0]) {
+        return;
+    }
+    t->seq = 0;
+    t->nkeys = 0;
+    t->next_retry = 0.0;
+    char sink[sizeof(t->spec)] = {0};
+    if (strcmp(spec, "auto") == 0) {
+        spec = getenv("PUFFER_TELEMETRY");
+    }
+    if (!spec || !*spec) {
+        char path[4096];
+        const char* home = getenv("HOME");
+        snprintf(path, sizeof(path), "%s/.config/puffertel/sink", home ? home : "");
+        FILE* file = home ? fopen(path, "r") : NULL;
+        while (file && !sink[0] && fgets(sink, sizeof(sink), file)) {
+            sink[strcspn(sink, "\r\n")] = 0;
+        }
+        if (file) {
+            fclose(file);
+        }
+        struct stat st;
+        spec = sink;
+        if (!sink[0] && stat("/tmp/puffer_tel.sock", &st) == 0) {
+            spec = "unix:/tmp/puffer_tel.sock";
+        } else if (!sink[0]) {
+            snprintf(sink, sizeof(sink), "%s/puf", puf_ini_get_str(ini, "base", "log_dir"));
+        }
+    }
+    snprintf(t->spec, sizeof(t->spec), "%s", spec);
+    snprintf(t->env, sizeof(t->env), "%s", env);
+    snprintf(t->run_id, sizeof(t->run_id), "%s", run_id);
+    uint64_t h = 14695981039346656037ULL;
+    const char* parts[3] = {t->env, "/", t->run_id};
+    for (int k = 0; k < 3; k++) {
+        for (const unsigned char* s = (const unsigned char*)parts[k]; *s; s++) {
+            h = (h ^ *s) * 1099511628211ULL;
+        }
+    }
+    t->run_hash = h;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    t->start_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    char host[128] = {0};
+    if (gethostname(host, sizeof(host) - 1) != 0) {
+        host[0] = 0;
+    }
+    uint16_t el = strlen(t->env), rl = strlen(t->run_id), hl = strlen(host);
+    int p = 24;
+    memcpy(t->init_buf + p, t->env, el);
+    p += el;
+    memcpy(t->init_buf + p, t->run_id, rl);
+    p += rl;
+    memcpy(t->init_buf + p, host, hl);
+    p += hl;
+    uint16_t ncfg = 0;
+    for (int s = 0; ini && s < ini->num_sections; s++) {
+        Dict* sec = &ini->sections[s];
+        for (int i = 0; i < sec->size; i++) {
+            DictItem* it = &sec->items[i];
+            char key[256], vbuf[64];
+            const char* val = it->str;
+            if (!val) {
+                snprintf(vbuf, sizeof(vbuf), "%.17g", it->value);
+                val = vbuf;
+            }
+            int kl = snprintf(key, sizeof(key), "%s.%s", sec->name, it->key);
+            size_t vl = strlen(val);
+            if (kl <= 0 || kl >= (int)sizeof(key) || vl > 1024
+                    || p + 4 + kl + (int)vl > PUF_TEL_INIT_BUF) {
+                continue;
+            }
+            tel_u16(t->init_buf + p, kl);
+            tel_u16(t->init_buf + p + 2, vl);
+            memcpy(t->init_buf + p + 4, key, (size_t)kl);
+            memcpy(t->init_buf + p + 4 + kl, val, vl);
+            p += 4 + kl + (int)vl;
+            ncfg++;
+        }
+    }
+    tel_u64(t->init_buf, t->run_hash);
+    tel_u64(t->init_buf + 8, t->start_ns);
+    tel_u16(t->init_buf + 16, el);
+    tel_u16(t->init_buf + 18, rl);
+    tel_u16(t->init_buf + 20, hl);
+    tel_u16(t->init_buf + 22, ncfg);
+    t->init_len = p;
+    if (strncmp(t->spec, "unix:", 5) == 0) {
+        t->mode = 1;
+        puf_tel_ensure(t);
+        return;
+    }
+    char dir[1024], path[1200];
+    snprintf(dir, sizeof(dir), "%s/%s", t->spec, t->env);
+    mkdir_p(dir);
+    snprintf(path, sizeof(path), "%s/%s.puf", dir, t->run_id);
+    t->fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (t->fd >= 0) {
+        t->mode = 2;
+        puf_tel_send_raw(t, 1, 0, 0, t->init_buf, (uint32_t)t->init_len);
+    }
+}
+
+void puf_tel_tick(PufTel* t, Dict* log, uint64_t steps,
+        float uptime, uint32_t epoch) {
+    if (t->mode == 0) {
+        return;
+    }
+    int old_n = t->nkeys;
+    for (int i = 0; i < log->size && t->nkeys < PUF_TEL_MAX_KEYS; i++) {
+        const char* k = log->items[i].key;
+        int found = 0;
+        for (int j = 0; j < t->nkeys; j++) {
+            if (strcmp(t->keys[j], k) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            snprintf(t->keys[t->nkeys++], PUF_DICT_MAX_KEY, "%s", k);
+        }
+    }
+    int was_open = t->fd >= 0;
+    if (!puf_tel_ensure(t)) {
+        return;
+    }
+    if (was_open && t->nkeys > old_n) {
+        puf_tel_send_schema(t, old_n);
+        if (t->fd < 0) {
+            return;
+        }
+    }
+    tel_u64(t->buf, steps);
+    tel_f32(t->buf + 8, uptime);
+    tel_u32(t->buf + 12, epoch);
+    for (int i = 0; i < t->nkeys; i++) {
+        DictItem* it = dict_find(log, t->keys[i]);
+        tel_f32(t->buf + 16 + 4 * i, it ? (float)it->value : NAN);
+    }
+    puf_tel_send_raw(t, 3, 0, (uint16_t)t->nkeys,
+        t->buf, (uint32_t)(16 + 4 * t->nkeys));
+}
+
+void puf_tel_ckpt(PufTel* t, uint64_t steps, uint32_t epoch,
+        const char* path, const char* tag) {
+    if (!puf_tel_ensure(t)) {
+        return;
+    }
+    struct stat st;
+    uint64_t fbytes = 0, mtime_ns = 0;
+    if (stat(path, &st) == 0) {
+        fbytes = (uint64_t)st.st_size;
+        mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL
+            + (uint64_t)st.st_mtim.tv_nsec;
+    }
+    size_t pl = strlen(path), tl = strlen(tag);
+    if (tl > 64) {
+        tl = 64;
+    }
+    if (32 + pl + tl > PUF_TEL_BUF) {
+        pl = PUF_TEL_BUF - 32 - tl;
+    }
+    tel_u64(t->buf, steps);
+    tel_u32(t->buf + 8, epoch);
+    tel_u16(t->buf + 12, pl);
+    tel_u16(t->buf + 14, tl);
+    tel_u64(t->buf + 16, fbytes);
+    tel_u64(t->buf + 24, mtime_ns);
+    memcpy(t->buf + 32, path, pl);
+    memcpy(t->buf + 32 + pl, tag, tl);
+    puf_tel_send_raw(t, 4, 0, 0, t->buf, (uint32_t)(32 + pl + tl));
+}
+
+void puf_tel_end(PufTel* t, uint64_t steps, float uptime,
+        uint32_t epoch, uint32_t reason, float score) {
+    if (!puf_tel_ensure(t)) {
+        return;
+    }
+    uint8_t p[24];
+    tel_u64(p, steps);
+    tel_f32(p + 8, uptime);
+    tel_u32(p + 12, epoch);
+    tel_u32(p + 16, reason);
+    tel_f32(p + 20, score);
+    puf_tel_send_raw(t, 6, 0, 0, p, 24);
+}
+
+void puf_tel_close(PufTel* t) {
+    if (t->fd >= 0) {
+        close(t->fd);
+        t->fd = -1;
+    }
+    t->mode = 0;
+}
+
 // Missing keys keep last train values when merged into last_log.
 static double dash_num(Dict* log, const char* key, double fallback) {
     DictItem* it = dict_find(log, key);
@@ -3039,9 +3381,65 @@ static void sweep_metric_key(Ini* ini, char* buf, size_t n) {
     snprintf(buf, n, "%s%s", strchr(metric, '/') ? "" : "env/", metric);
 }
 
+#define PUF_EVAL_MAX_W 160
+#define PUF_EVAL_MAX_H 120
+#define PUF_EVAL_META_BYTES 32
+#define PUF_EVAL_PIX_MAX (PUF_EVAL_MAX_W * PUF_EVAL_MAX_H * 3)
+
+static void puf_eval_emit(PufTel* tel, PuffeRL* p, uint8_t* buf, int render,
+        uint64_t ep_id, uint32_t ep_step, uint8_t flags,
+        float reward, float ep_return, uint32_t action, int* last_fd) {
+    if (!puf_tel_ensure(tel)) {
+        return;
+    }
+    if (tel->mode == 1 && tel->fd != *last_fd) {
+        int sndbuf = 512 * 1024;
+        setsockopt(tel->fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+        *last_fd = tel->fd;
+    }
+    int w = 0, h = 0, pixfmt = 0, nbytes = 0;
+    if (PUF_BACKEND != PUF_GPU) {
+        nbytes = puf_eval_capture(p->vec->envs,
+            buf + PUF_EVAL_META_BYTES, PUF_EVAL_PIX_MAX, &w, &h, &pixfmt);
+    }
+    if (nbytes <= 0 && render && IsWindowReady()) {
+        Image img = LoadImageFromScreen();
+        if (img.data && img.width > 0 && img.height > 0) {
+            if (img.width > PUF_EVAL_MAX_W || img.height > PUF_EVAL_MAX_H) {
+                ImageResize(&img, PUF_EVAL_MAX_W, PUF_EVAL_MAX_H);
+            }
+            ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8);
+            int fb = img.width * img.height * 3;
+            if (fb > 0 && fb <= PUF_EVAL_PIX_MAX) {
+                memcpy(buf + PUF_EVAL_META_BYTES, img.data, (size_t)fb);
+                w = img.width;
+                h = img.height;
+                pixfmt = 1;
+                nbytes = fb;
+            }
+        }
+        UnloadImage(img);
+    }
+    if (nbytes <= 0) {
+        return;
+    }
+    tel_u64(buf, ep_id);
+    tel_u32(buf + 8, ep_step);
+    tel_u16(buf + 12, (uint16_t)w);
+    tel_u16(buf + 14, (uint16_t)h);
+    buf[16] = (uint8_t)pixfmt;
+    buf[17] = flags;
+    tel_u16(buf + 18, 0);
+    tel_f32(buf + 20, reward);
+    tel_f32(buf + 24, ep_return);
+    tel_u32(buf + 28, action);
+    puf_tel_send_raw(tel, 5, 0, 0, buf,
+        (uint32_t)(PUF_EVAL_META_BYTES + nbytes));
+}
+
 // board!=NULL: merge env/* into train last_log (uptime + util/* stay frozen).
 static EvalResult eval_loop(Ini* ini, PuffeRL* p, int mode, int verbose,
-        int render, long eval_episodes, Dict* board, int epoch) {
+        int render, long eval_episodes, Dict* board, int epoch, PufTel* tel) {
     int match = mode == EVAL_MATCH;
     char metric_key[128];
     sweep_metric_key(ini, metric_key, sizeof(metric_key));
@@ -3051,15 +3449,53 @@ static EvalResult eval_loop(Ini* ini, PuffeRL* p, int mode, int verbose,
         vec_log(p->vec, &wipe, 1);
         dict_clear(&wipe);
     }
+    uint8_t* eval_buf = NULL;
+    uint64_t ep_id = 0;
+    uint32_t ep_step = 0;
+    float ep_return = 0.0f;
+    double last_eval_frame = 0.0;
+    int last_eval_fd = -1;
+    if (tel) {
+        eval_buf = (uint8_t*)calloc(1,
+            PUF_EVAL_META_BYTES + PUF_EVAL_PIX_MAX);
+        assert(eval_buf && "eval telemetry buffer alloc failed");
+        puf_eval_emit(tel, p, eval_buf, render, ep_id, 0, 0,
+            0.0f, 0.0f, 0, &last_eval_fd);
+        last_eval_frame = wall_clock();
+    }
     double last_dash = 0;
     while (true) {
         if (render) {
             puf_render(p->vec->envs);
             if (WindowShouldClose()) {
+                free(eval_buf);
                 return result;
             }
         }
         rollouts(p);
+        if (tel) {
+            float rew = 0.0f, term = 0.0f;
+            uint32_t act = 0;
+            if (PUF_BACKEND != PUF_GPU) {
+                rew = p->vec->rewards[0];
+                term = p->vec->terminals[0];
+                act = p->vec->actions[0] >= 0.0f
+                    ? (uint32_t)(long)p->vec->actions[0] : 0;
+            }
+            ep_return += rew;
+            ep_step += (uint32_t)p->hypers.horizon;
+            double fnow = wall_clock();
+            if (term != 0.0f || fnow - last_eval_frame >= (1.0 / 30.0)) {
+                puf_eval_emit(tel, p, eval_buf, render, ep_id, ep_step,
+                    term != 0.0f ? 1 : 0, rew, ep_return, act, &last_eval_fd);
+                last_eval_frame = fnow;
+            }
+            if (term != 0.0f) {
+                ep_id++;
+                ep_step = 0;
+                ep_return = 0.0f;
+            }
+        }
         Dict el = {0};
         trainer_eval_log(p, &el);
         if (board) {
@@ -3098,6 +3534,7 @@ static EvalResult eval_loop(Ini* ini, PuffeRL* p, int mode, int verbose,
         }
         result.games = (int)n;
         dict_clear(&el);
+        free(eval_buf);
         return result;
     }
 }
@@ -3165,8 +3602,24 @@ EvalResult run_eval(Ini* ini, TrainContext* ctx, int mode, int verbose,
         int render) {
     long n = puf_ini_get(ini, "base", "eval_episodes");
     assert((render || n > 0) && "eval requires positive base.eval_episodes");
+    PufTel tel = {0};
+    tel.fd = -1;
+    double tel_t0 = wall_clock();
+    const char* tel_spec = puf_ini_get_str(ini, "base", "telemetry");
+    if (tel_spec && tel_spec[0]) {
+        puf_tel_init(&tel, ini, tel_spec,
+            puf_ini_get_str(ini, "base", "env_name"),
+            puf_ini_get_str(ini, "base", "run_id"));
+    }
     PuffeRL* p = eval_make(ini, ctx, mode, render);
-    EvalResult r = eval_loop(ini, p, mode, verbose, render, n, NULL, 0);
+    EvalResult r = eval_loop(ini, p, mode, verbose, render, n, NULL, 0,
+        tel.mode ? &tel : NULL);
+    if (tel.mode) {
+        uint64_t eval_steps = p ? (uint64_t)p->global_step : 0;
+        puf_tel_end(&tel, eval_steps, (float)(wall_clock() - tel_t0),
+            0, 0, r.score);
+        puf_tel_close(&tel);
+    }
     if (!render) {
         long nparams = 0;
         if (p && p->policies) {
@@ -3223,6 +3676,14 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         mkdir_p(log_dir);
     }
 
+    PufTel tel;
+    tel.fd = -1;
+    tel.mode = 0;
+    if (ctx->artifact_owner) {
+        puf_tel_init(&tel, ini, puf_ini_get_str(ini, "base", "telemetry"),
+            puf_ini_get_str(ini, "base", "env_name"), run_id);
+    }
+
     PuffeRL* pufferl = create_pufferl(ini, ctx);
     int save_state = pufferl->rnd && ctx->world_size == 1 && !use_selfplay;
     assert((!puf_ini_get(ini, "base", "resume") || save_state)
@@ -3233,6 +3694,11 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         snprintf(initial_checkpoint, sizeof(initial_checkpoint),
             "%s/%016ld.bin", checkpoint_dir, pufferl->global_step);
         puf_save_weights(pufferl, initial_checkpoint);
+        if (ctx->artifact_owner) {
+            puf_tel_ckpt(&tel,
+                (uint64_t)pufferl->global_step * pufferl->hypers.world_size,
+                (uint32_t)pufferl->epoch, initial_checkpoint, "initial");
+        }
         selfplay.num_hist = pufferl->num_policies - 1;
         assert(selfplay.num_hist > 0 && selfplay.num_hist <= SELFPLAY_MAX_HIST
             && "selfplay requires num_policies in 2..SELFPLAY_MAX_HIST+1");
@@ -3295,7 +3761,8 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     // Snapshot of parent's Protein early-stop model (active in non-selfplay sweep workers).
     int sweep_worker = (int)puf_ini_get(ini, "base", "result_fd") >= 0;
     SweepSpace stop_space = {
-        .optimize_direction = strcmp(puf_ini_get_str(ini, "sweep", "goal"), "minimize") == 0 ? -1 : 1,
+        .optimize_direction = strcmp(puf_ini_get_str(ini, "sweep", "goal"),
+            "minimize") == 0 ? -1 : 1,
     };
     ProteinSweep stop_model = {
         .space = &stop_space,
@@ -3361,6 +3828,10 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
                 puf_save_weights(pufferl, saved_checkpoint);
             }
             if (ctx->artifact_owner) {
+                puf_tel_ckpt(&tel,
+                    (uint64_t)pufferl->global_step * pufferl->hypers.world_size,
+                    (uint32_t)pufferl->epoch, saved_checkpoint,
+                    epoch == train_epochs - 1 ? "final" : "periodic");
                 if (save_state) {
                     // Publish momentum and the step only after both matching files exist.
                     char path[4096], tmp[4096];
@@ -3452,6 +3923,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         int episodes = dict_get(&new_log, "env/n") > 0;
         if (ctx->artifact_owner) {
             puf_dashboard_print(ini, pufferl, &new_log, (int)pufferl->epoch);
+            puf_tel_tick(&tel, &new_log,
+                (uint64_t)global_step * pufferl->hypers.world_size,
+                (float)(now - pufferl->start_time), (uint32_t)pufferl->epoch);
         }
         result.cost = dict_get(&new_log, "uptime");
         result.steps = dict_get(&new_log, "agent_steps");
@@ -3507,6 +3981,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         if (stop_code == 2) {
             fprintf(stderr, "sweep worker non-finite loss at step %.0f; aborting\n",
                 result.steps);
+            puf_tel_end(&tel, (uint64_t)result.steps, (float)result.cost,
+                (uint32_t)pufferl->epoch, 2, result.score);
+            puf_tel_close(&tel);
             if (d_stop_flag != NULL) cudaFree(d_stop_flag);
             close_pufferl(pufferl);
             _exit(1);
@@ -3517,6 +3994,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
                 snprintf(final_checkpoint, sizeof(final_checkpoint),
                     "%s/%016ld.bin", checkpoint_dir, pufferl->global_step);
                 puf_save_weights(pufferl, final_checkpoint);
+                puf_tel_ckpt(&tel,
+                    (uint64_t)pufferl->global_step * pufferl->hypers.world_size,
+                    (uint32_t)pufferl->epoch, final_checkpoint, "final");
             }
             break;
         }
@@ -3585,7 +4065,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         };
         PuffeRL* ep = eval_make(ini, &eval_ctx, EVAL_SCORE, 0);
         EvalResult r = eval_loop(ini, ep, EVAL_SCORE, 1, 0, eval_episodes,
-            &last_log, eval_epoch);
+            &last_log, eval_epoch, NULL);
         result.score = result.scores[result.points - 1] = r.score;
         close_pufferl(ep);
     }
@@ -3643,7 +4123,8 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
                 }
             }
             env_restart(ep);
-            EvalResult r = eval_loop(ini, ep, EVAL_SCORE, 0, 0, bot_games, NULL, 0);
+            EvalResult r = eval_loop(ini, ep, EVAL_SCORE, 0, 0, bot_games,
+                NULL, 0, NULL);
             sum += r.perf;
             printf("bot_eval policy=%d games=%d perf=%.4f\n",
                 (int)ladder[i], r.games, r.perf);
@@ -3666,7 +4147,8 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             }
             puf_ini_put(ini, "base.load_enemy_model_path", selfplay.pool[i]);
             PuffeRL* ep = eval_make(ini, &eval_ctx, EVAL_MATCH, 0);
-            EvalResult r = eval_loop(ini, ep, EVAL_MATCH, 0, 0, pool_games, NULL, 0);
+            EvalResult r = eval_loop(ini, ep, EVAL_MATCH, 0, 0, pool_games,
+                NULL, 0, NULL);
             close_pufferl(ep);
             sum += r.score;
             n_opp++;
@@ -3715,6 +4197,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         dict_clear(&log_history.items[i]);
     }
     free(log_history.items);
+    puf_tel_end(&tel, (uint64_t)result.steps, (float)result.cost,
+        (uint32_t)eval_epoch, early_stopped ? 1 : 0, result.score);
+    puf_tel_close(&tel);
     free(selfplay.pool);
     return result;
 }
@@ -3829,7 +4314,8 @@ int main(int argc, char** argv) {
     setbuf(stderr, NULL);
     if (argc < 2) {
         fprintf(stderr,
-            "usage: %s train|eval|match|sweep [latest|MODEL.bin] [--headless] [--section.key=value ...]\n",
+            "usage: %s train|eval|match|sweep [latest|MODEL.bin] [--headless] "
+            "[--section.key=value ...]\n",
             argv[0]);
         exit(1);
     }

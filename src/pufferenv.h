@@ -55,6 +55,14 @@ void puf_log(Log* log, Dict* out);
 static inline void puf_set_bot_policy(Env* env, int bot_policy) {
 }
 #endif
+// Eval stream capture hook. Default no-op; envs with structured cell capture
+// #define PUF_HAS_EVAL_CAPTURE and fill dst (<= max_bytes), setting w/h/pixfmt.
+#ifndef PUF_HAS_EVAL_CAPTURE
+static inline int puf_eval_capture(Env* env, uint8_t* dst, int max_bytes,
+        int* w, int* h, int* pixfmt) {
+    return 0;
+}
+#endif
 
 typedef uint16_t bf16;
 
