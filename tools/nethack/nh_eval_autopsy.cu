@@ -463,10 +463,10 @@ static inline void update_gates_and_stages(Nethack* env, EnvAudit* a, const Last
         if (s > 4) s = 4;
         if (s > a->soko_max_s) a->soko_max_s = s;
     }
-    if (!a->quarantined && a->prev_depth > 0) {
-        if (dn == a->prev_dn && (abs(dl - a->prev_dl) > 1 || abs(depth - a->prev_depth) > 3)) {
-            a->quarantined = 1;
-        }
+    if (!a->quarantined && a->prev_depth > 0 && !nh_school_ready(depth, ll->xl)
+            && dn == a->prev_dn
+            && (abs(dl - a->prev_dl) > 1 || abs(depth - a->prev_depth) > 3)) {
+        a->quarantined = 1;
     }
     a->prev_dn = dn;
     a->prev_dl = dl;

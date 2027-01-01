@@ -489,15 +489,49 @@ static void nh_stage_weights(NhSchool* t) {
     }
     double base = t->share < 0.0 ? fmin(1.0, mass) / 3.0 : t->share;
     t->target = base * nh_anneal_mult(t);
-    if (t->target < 0.0) t->target = 0.0;
-    if (t->target > 1.0) t->target = 1.0;
+    if (t->target < 0.0) {
+        t->target = 0.0;
+    }
+    if (t->target > 1.0) {
+        t->target = 1.0;
+    }
     __atomic_store_n(&t->target_q, (uint32_t)llround(t->target * 1e6), __ATOMIC_RELAXED);
     __atomic_store_n(&t->mass_q, (uint32_t)llround(fmin(1.0, mass) * 1e6), __ATOMIC_RELAXED);
+
+    // Reserve explicit branch slices (S1..S4, Q1..Q3, M3-4/M5+) when populated so
+    // non-lethal retreat branches (0% death mass) still get dedicated School practice.
+    static const struct { int lo, hi; double slice; } GROUPS[3] = {
+        {17, 20, 0.10},
+        {21, 23, 0.05},
+        {15, 16, 0.05},
+    };
+    double res[NH_SCH_STAGES] = {0};
+    double res_tot = 0.0;
+    for (int g = 0; g < 3; g++) {
+        int cnt = 0;
+        for (int L = GROUPS[g].lo; L <= GROUPS[g].hi; L++) {
+            if (t->arr_n[L] || t->bucket_active[L]) {
+                cnt++;
+            }
+        }
+        if (cnt > 0) {
+            for (int L = GROUPS[g].lo; L <= GROUPS[g].hi; L++) {
+                if (t->arr_n[L] || t->bucket_active[L]) {
+                    res[L] = GROUPS[g].slice / (double)cnt;
+                }
+            }
+            res_tot += GROUPS[g].slice;
+        }
+    }
+    double rem = 1.0 - res_tot;
     for (int L = 0; L < NH_SCH_STAGES; L++) {
         t->line_w[L] = 0.0;
-        if (!useful[L]) continue;
+        if (!useful[L]) {
+            continue;
+        }
         double w = mass > 0.0 ? t->rates.mass[L] / mass : 1.0 / (double)eligible;
-        t->line_w[L] = t->line_floor / (double)eligible + (1.0 - t->line_floor) * w;
+        double base_w = t->line_floor / (double)eligible + (1.0 - t->line_floor) * w;
+        t->line_w[L] = res[L] + rem * base_w;
     }
 }
 
@@ -942,21 +976,33 @@ static NhSnap* nh_pool_claim(Nethack* env) {
 // Categorical, readiness-qualified practice outcome & termination accounting (Astra R25/R26).
 static int nh_pool_after_step(Nethack* env, int done, int won) {
     NhSchool* t = g_nh;
-    if (!t || !env->in_practice) return done;
+    if (!t || !env->in_practice) {
+        return done;
+    }
     env->pool_steps++;
-
-    int timed_out = (!done && !won && env->pool_limit > 0 && env->pool_steps >= env->pool_limit);
-    int end = done || won || timed_out
-        || (!t->continue_floors && env->cur_stage != env->pool_stage0);
-    if (won) __atomic_fetch_add(&t->diag_practice_wins, 1, __ATOMIC_RELAXED);
 
     int L = env->pool_stage0;
     int pred = env->pool_pred;
+    int cur_dn = (int)(env->prev_floor >> 8);
+    int cur_dl = (int)(env->prev_floor & 0xFF);
+    int soko_prac = (pred < 0 && L >= 17 && L <= 20);
+    int soko_left = (soko_prac && cur_dn != NH_DNUM_SOKOBAN);
+    int timed_out = (!done && !won && env->pool_limit > 0 && env->pool_steps >= env->pool_limit);
+    int end = done || won || timed_out || soko_left
+        || (!t->continue_floors && env->cur_stage != L);
+    if (won) {
+        __atomic_fetch_add(&t->diag_practice_wins, 1, __ATOMIC_RELAXED);
+    }
+
     int win = 0;
     if (!env->school_quarantined) {
         if (pred >= 0) {
             win = (env->pool_target_mile >= 0
                 && ((env->milestones_mask & (1ULL << env->pool_target_mile)) != 0));
+        } else if (soko_prac) {
+            win = (!soko_left && (env->pool_soko_fills > 0
+                || (env->paid.solved & ~env->pool_start_soko_solved) != 0
+                || cur_dl < env->pool_start_dl || won));
         } else {
             win = (env->school_floors > env->pool_start_school_floors
                 || ((env->school_special_seen & ~env->pool_start_school_special) != 0)
@@ -1082,9 +1128,13 @@ static void nh_refresh(NhSchool* t) {
             tot_act += t->slots[b].active;
             tot_cap += nh_capacity(t, &t->slots[b]);
         }
+        double ws = t->line_w[17] + t->line_w[18] + t->line_w[19] + t->line_w[20];
+        double wq = t->line_w[21] + t->line_w[22] + t->line_w[23];
+        double wm = t->line_w[15] + t->line_w[16];
         fprintf(stderr, "[nethack/school] mode=2-R25 ref=%llu steps=%llu | bkt=%d arr=%d "
                 "pred=%d (rec=%llu back=%llu fwd=%llu at0=%d win=%llu/%llu maxd=%llu) | "
-                "share=%.3f tgt=%.3f slots=%d/%d | cap=%llu rej=%llu q=%llu | top_mass=%s | starts L=%llu B=%llu P=%llu\n",
+                "share=%.3f tgt=%.3f slots=%d/%d | cap=%llu rej=%llu q=%llu | "
+                "br=S:%.2f,Q:%.2f,M:%.2f | top_mass=%s | starts L=%llu B=%llu P=%llu\n",
                 (unsigned long long)t->refreshes,
                 (unsigned long long)__atomic_load_n(&t->steps, __ATOMIC_RELAXED),
                 b_filled, arr_tot, t->pred_n,
@@ -1097,6 +1147,7 @@ static void nh_refresh(NhSchool* t) {
                 (unsigned long long)__atomic_load_n(&t->captures, __ATOMIC_RELAXED),
                 (unsigned long long)__atomic_load_n(&t->ready_rejects, __ATOMIC_RELAXED),
                 (unsigned long long)__atomic_load_n(&t->jump_quarantines, __ATOMIC_RELAXED),
+                ws, wq, wm,
                 used ? top : "-",
                 (unsigned long long)t->starts_line,
                 (unsigned long long)t->starts_bucket,

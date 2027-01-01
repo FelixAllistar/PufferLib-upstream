@@ -631,6 +631,112 @@ static void test_reward_hacks_and_bugs(void) {
         assert(dt0 >= 300 && dt1 == 0);
     }
     free_env(env);
+
+    /* 15. School branch-slice weights, Sokoban anti-retreat win gate, & ready jump quarantine */
+    {
+        NhSchool sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.share = 0.28;
+        sc.continue_floors = 1;
+        sc.arr_n[4] = 1;
+        sc.arr_n[15] = 1;
+        sc.arr_n[17] = 1;
+        sc.arr_n[21] = 1;
+        sc.rates.mass[4] = 1.0;
+        nh_stage_weights(&sc);
+        double wsum = 0.0;
+        for (int L = 0; L < NH_SCH_STAGES; L++) {
+            wsum += sc.line_w[L];
+        }
+        printf("  [TEST 15a: School Branch Slices] S1=%.3f Q1=%.3f M3-4=%.3f D5=%.3f sum=%.6f --> %s\n",
+               sc.line_w[17], sc.line_w[21], sc.line_w[15], sc.line_w[4], wsum,
+               (fabs(sc.line_w[17] - 0.10) < 1e-6 && fabs(sc.line_w[21] - 0.05) < 1e-6
+                && fabs(sc.line_w[15] - 0.05) < 1e-6 && fabs(wsum - 1.0) < 1e-6) ? "OK" : "BUG");
+        assert(fabs(sc.line_w[17] - 0.10) < 1e-6);
+        assert(fabs(sc.line_w[21] - 0.05) < 1e-6);
+        assert(fabs(sc.line_w[15] - 0.05) < 1e-6);
+        assert(fabs(wsum - 1.0) < 1e-6);
+
+        NhSlots sl;
+        memset(&sl, 0, sizeof(sl));
+        pthread_mutex_init(&sc.lock, NULL);
+        g_nh = &sc;
+        Nethack mock;
+        memset(&mock, 0, sizeof(mock));
+        mock.slots = &sl;
+
+        /* 15b: Retreat from S1 to Main => end=1, win=0 (blocks Main-floor win exploit) */
+        sl.active = 1;
+        sl.by_stage[17] = 1;
+        mock.in_practice = 1;
+        mock.pool_pending = 1;
+        mock.pool_charge = 17;
+        mock.pool_stage0 = 17;
+        mock.pool_pred = -1;
+        mock.pool_bucket = -1;
+        mock.pool_start_dl = 4;
+        mock.school_floors = 5;
+        mock.pool_start_school_floors = 4;
+        mock.prev_floor = (unsigned)(NH_DNUM_MAIN << 8 | 7);
+        int end_ret = nh_pool_after_step(&mock, 0, 0);
+        printf("  [TEST 15b: S1 Retreat Anti-Exploit] end=%d att=%u win=%u --> %s\n",
+               end_ret, sc.line_att[17], sc.line_win[17],
+               (end_ret == 1 && sc.line_att[17] == 1 && sc.line_win[17] == 0) ? "OK" : "BUG");
+        assert(end_ret == 1 && sc.line_att[17] == 1 && sc.line_win[17] == 0);
+
+        /* 15c: Real S1 pit fill in Sokoban => win=1 and episode continues */
+        sl.active = 1;
+        sl.by_stage[17] = 1;
+        mock.in_practice = 1;
+        mock.pool_pending = 1;
+        mock.pool_soko_fills = 1;
+        mock.prev_floor = (unsigned)(NH_DNUM_SOKOBAN << 8 | 4);
+        int end_fill = nh_pool_after_step(&mock, 0, 0);
+        printf("  [TEST 15c: S1 Pit Fill Win] end=%d att=%u win=%u --> %s\n",
+               end_fill, sc.line_att[17], sc.line_win[17],
+               (end_fill == 0 && sc.line_att[17] == 2 && sc.line_win[17] == 1) ? "OK" : "BUG");
+        assert(end_fill == 0 && sc.line_att[17] == 2 && sc.line_win[17] == 1);
+        nh_pool_release(&mock);
+        g_nh = NULL;
+        pthread_mutex_destroy(&sc.lock);
+    }
+
+    /* 15d: Underleveled 2-floor jump IS quarantined; ready hero survives 2-floor trapdoor */
+    make_env(env, 719);
+    if (apply_spec(env, "xl 1\nlevel mines:3 at up\n") == 0) {
+        NhSchool sc;
+        NhSlots sl;
+        memset(&sc, 0, sizeof(sc));
+        memset(&sl, 0, sizeof(sl));
+        pthread_mutex_init(&sc.lock, NULL);
+        g_nh = &sc;
+        env->slots = &sl;
+        env->school_quarantined = 0;
+        env->prev_floor = (unsigned)(NH_DNUM_MINES << 8 | 1);
+        env->prev_depth = (int)env->blstats[NLE_BL_DEPTH] - 2;
+        memset(env->agents[0].actions, 0, NUM_ATNS * sizeof(float));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        int q_under = env->school_quarantined;
+        char err[128] = "";
+        nle_build(env->ctx, &env->obs, "keep\nxl 10\n", err, sizeof(err));
+        nethack_drain_prompts(env);
+        nle_obs_refresh(env->ctx, &env->obs);
+        env->school_quarantined = 0;
+        env->prev_floor = (unsigned)(NH_DNUM_MINES << 8 | 1);
+        env->prev_depth = (int)env->blstats[NLE_BL_DEPTH] - 2;
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        int q_ready = env->school_quarantined;
+        printf("  [TEST 15d: Jump-Quarantine Ready Gate] ready_q=%d under_q=%d --> %s\n",
+               q_ready, q_under, (q_ready == 0 && q_under == 1) ? "OK" : "BUG");
+        assert(q_ready == 0 && q_under == 1);
+        env->slots = NULL;
+        nh_traj_clear(env);
+        g_nh = NULL;
+        pthread_mutex_destroy(&sc.lock);
+    }
+    free_env(env);
     free(env);
 }
 

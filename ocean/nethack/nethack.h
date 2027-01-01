@@ -210,6 +210,9 @@ struct Env {
     uint8_t pool_bursted;
     int pool_charge;
     int pool_stage0;
+    int pool_start_dl;
+    int pool_start_soko_solved;
+    int pool_soko_fills;
     int pool_start_school_floors;
     int pool_start_school_special;
     uint32_t pool_start_stages_seen;
@@ -1454,6 +1457,9 @@ static float nethack_reward(Nethack* env) {
         }
     }
 
+    if (env->in_practice && env->ctx->soko_fills > 0) {
+        env->pool_soko_fills += env->ctx->soko_fills;
+    }
     float ds_fill = 0.25f * env->ctx->soko_fills;
     r += ds_fill;
 #ifdef NH_AUDIT_HOOKS
@@ -1826,6 +1832,9 @@ static void nethack_do_reset(Nethack* env) {
         env->pool_clock = 0;
         if (env->in_practice) {
             env->pool_stage0 = env->cur_stage;
+            env->pool_start_dl = (int)(env->prev_floor & 0xFF);
+            env->pool_start_soko_solved = env->paid.solved;
+            env->pool_soko_fills = 0;
             env->pool_start_school_floors = env->school_floors;
             env->pool_start_school_special = env->school_special_seen;
             env->pool_start_stages_seen = env->school_stages_seen;
@@ -2085,14 +2094,13 @@ void puf_step(Nethack* env) {
             env->stage_steps++;
         }
 
-        // Suspicious multi-level jump check (Astra R25 B): quarantine episode from archive writes.
-        if (!env->obs.done && !env->school_quarantined) {
-            int same_branch = (cur_dn == prev_dn);
-            if (same_branch && (abs(cur_dl - prev_dl) > 1 || abs(cur_depth - prev_depth_before) > 3)) {
-                env->school_quarantined = 1;
-                nh_traj_clear(env);
-                __atomic_fetch_add(&g_nh->jump_quarantines, 1, __ATOMIC_RELAXED);
-            }
+        // Quarantine only underleveled multi-level jumps (ready heroes hit legit trapdoors/teleporters).
+        if (!env->obs.done && !env->school_quarantined && !nh_school_ready(cur_depth, cur_xp)
+                && cur_dn == prev_dn
+                && (abs(cur_dl - prev_dl) > 1 || abs(cur_depth - prev_depth_before) > 3)) {
+            env->school_quarantined = 1;
+            nh_traj_clear(env);
+            __atomic_fetch_add(&g_nh->jump_quarantines, 1, __ATOMIC_RELAXED);
         }
 
         // Readiness gate (Astra R26): XL >= min(12, 1 + (depth - 1) / 2).
