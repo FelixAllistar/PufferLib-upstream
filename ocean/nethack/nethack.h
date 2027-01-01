@@ -45,8 +45,32 @@ extern int nle_cast_blocked(nle_ctx_t*);
 extern int nle_intrinsics(nle_ctx_t*);
 extern void nle_end(nle_ctx_t*);
 extern void nle_identity(nle_ctx_t*, int*, int*, int*, int*);
+extern void nle_killer_name(nle_ctx_t*, char*, int);
+extern void nle_death_info(nle_ctx_t*, nle_death_info_t*);
+extern void nle_probe_full(nle_ctx_t*, int*, int);
+extern void nle_autopsy_snap(nle_ctx_t*, int*, int);
+extern void nle_probe_state(nle_ctx_t*, int*);
 #ifdef __cplusplus
 }
+#endif
+
+#ifndef NH_AUDIT_HOOKS
+#define NH_AUDIT_ON_SEED(env) ((void)0)
+#define NH_AUDIT_ON_RESET(env) ((void)0)
+#define NH_AUDIT_ON_BEFORE_STEP(env, verb, slot, dirkey) ((void)0)
+#define NH_AUDIT_ON_LIVE_STEP(env, verb, bad_pick, time_before, reward) ((void)0)
+#define NH_AUDIT_ON_DONE(env, how) ((void)0)
+#else
+static void nh_audit_on_seed(Env* env);
+static void nh_audit_on_reset(Env* env);
+static void nh_audit_on_before_step(Env* env, int verb, int slot, int dirkey);
+static void nh_audit_on_live_step(Env* env, int verb, int bad_pick, long time_before, float reward);
+static void nh_audit_on_done(Env* env, int how);
+#define NH_AUDIT_ON_SEED(env) nh_audit_on_seed((env))
+#define NH_AUDIT_ON_RESET(env) nh_audit_on_reset((env))
+#define NH_AUDIT_ON_BEFORE_STEP(env, verb, slot, dirkey) nh_audit_on_before_step((env), (verb), (slot), (dirkey))
+#define NH_AUDIT_ON_LIVE_STEP(env, verb, bad_pick, time_before, reward) nh_audit_on_live_step((env), (verb), (bad_pick), (time_before), (reward))
+#define NH_AUDIT_ON_DONE(env, how) nh_audit_on_done((env), (how))
 #endif
 
 #include "netlib.h"
@@ -210,6 +234,13 @@ struct Env {
     Stats stats; // scalar counters first; the per-level visited map trails off
 
     // cold: render-only, no-slot backing and reset-time state
+#ifdef NH_AUDIT_HOOKS
+#define NH_REW_N 14 // exp gold xp score descent floor scout ac special gear disc surv soko death
+    void* audit;
+    int audit_skip_reset;
+    float rew_comp[NH_REW_N];
+    char audit_msg[NETHACK_MSG_LEN];
+#endif
     unsigned char chars[NH_GRID]; // render only: bound when a renderer asks
     short glyphs_local[NH_GRID]; // glyph backing when no observation slot is bound
     nle_settings settings;
@@ -1215,7 +1246,13 @@ static float nethack_tile_claim(Nethack* env, long dn, long dl, long px, long py
 
 static float nethack_reward(Nethack* env) {
     // death payout
-    if (env->obs.done) return env->obs.how_done == NH_SCH_ASCENDED ? 0 : env->death_penalty;
+    if (env->obs.done) {
+        float dr = env->obs.how_done == NH_SCH_ASCENDED ? 0 : env->death_penalty;
+#ifdef NH_AUDIT_HOOKS
+        env->rew_comp[13] += dr;
+#endif
+        return dr;
+    }
     long score_before = env->prev_score; // update_stats overwrites prev_score below
     long time_before = env->prev_time;
     int hp_before = env->stats.last_hp;
@@ -1232,14 +1269,23 @@ static float nethack_reward(Nethack* env) {
     // exp, gains only
     long exp = env->blstats[NLE_BL_EXP];
     exp = exp < env->prev_exp ? env->prev_exp : exp > 320 ? 320 : exp; // high-water through XL6
-    if (exp > env->prev_exp)
-        r += env->exp_coef * (float)(exp - env->prev_exp);
+    if (exp > env->prev_exp) {
+        float d = env->exp_coef * (float)(exp - env->prev_exp);
+        r += d;
+#ifdef NH_AUDIT_HOOKS
+        env->rew_comp[0] += d;
+#endif
+    }
     env->prev_exp = exp;
 
     // gold, net of start
     long g = env->blstats[NLE_BL_GOLD] - env->start_gold;
     if (g < 0) g = 0;
-    r += env->gold_coef * (float)(g - env->prev_gold);
+    float dg = env->gold_coef * (float)(g - env->prev_gold);
+    r += dg;
+#ifdef NH_AUDIT_HOOKS
+    env->rew_comp[1] += dg;
+#endif
     env->prev_gold = g;
 
     int ready = nh_school_ready(depth, env->blstats[NLE_BL_XP]);
@@ -1254,16 +1300,42 @@ static float nethack_reward(Nethack* env) {
         uint64_t paid = env->paid.floors[dn];
         if (!(paid & fb) && (ready || dn == NH_DNUM_SOKOBAN)) {
             env->paid.floors[dn] |= fb;
-            if (dn == NH_DNUM_SOKOBAN) r += (4 - dl) * env->special_coef;
-            else if (dn == NH_DNUM_MINES)
-                r += (dl == 2 || dl == 5 ? 1 : (sp & 64) || dl >= 6 ? 2 : 0) * env->special_coef;
-            else if (depth > 1) r += env->floor_coef + (dn == NH_DNUM_MAIN && fb > paid ? env->descent_coef : 0);
+            if (dn == NH_DNUM_SOKOBAN) {
+                float d = (4 - dl) * env->special_coef;
+                r += d;
+#ifdef NH_AUDIT_HOOKS
+                env->rew_comp[12] += d;
+#endif
+            } else if (dn == NH_DNUM_MINES) {
+                float d = (dl == 2 || dl == 5 ? 1 : (sp & 64) || dl >= 6 ? 2 : 0) * env->special_coef;
+                r += d;
+#ifdef NH_AUDIT_HOOKS
+                env->rew_comp[8] += d;
+#endif
+            } else if (depth > 1) {
+                float df = env->floor_coef;
+                float dd = (dn == NH_DNUM_MAIN && fb > paid ? env->descent_coef : 0);
+                r += df + dd;
+#ifdef NH_AUDIT_HOOKS
+                env->rew_comp[5] += df;
+                env->rew_comp[4] += dd;
+#endif
+            }
         }
     }
 
-    r += 0.15f * env->ctx->soko_fills;
-    if (env->paid.solved != 15 && (env->paid.solved |= env->ctx->soko_solved) == 15)
-        r += 4 * env->special_coef;
+    float ds_fill = 0.15f * env->ctx->soko_fills;
+    r += ds_fill;
+#ifdef NH_AUDIT_HOOKS
+    env->rew_comp[12] += ds_fill;
+#endif
+    if (env->paid.solved != 15 && (env->paid.solved |= env->ctx->soko_solved) == 15) {
+        float ds_sol = 4 * env->special_coef;
+        r += ds_sol;
+#ifdef NH_AUDIT_HOOKS
+        env->rew_comp[12] += ds_sol;
+#endif
+    }
     if (depth > env->stats.max_depth) {
         env->stats.max_depth = depth;
     }
@@ -1271,12 +1343,20 @@ static float nethack_reward(Nethack* env) {
     // xp level, max only
     int xp = (int)env->blstats[NLE_BL_XP];
     if (xp > env->stats.max_xp) {
-        r += env->xp_coef * (float)(xp - env->stats.max_xp);
+        float dx = env->xp_coef * (float)(xp - env->stats.max_xp);
+        r += dx;
+#ifdef NH_AUDIT_HOOKS
+        env->rew_comp[2] += dx;
+#endif
         env->stats.max_xp = xp;
     }
 
     // in-game score delta (the eval metric itself); coef 0 adds exactly 0.0f
-    r += env->score_coef * (float)(env->blstats[NLE_BL_SCORE] - score_before);
+    float dsc = env->score_coef * (float)(env->blstats[NLE_BL_SCORE] - score_before);
+    r += dsc;
+#ifdef NH_AUDIT_HOOKS
+    env->rew_comp[3] += dsc;
+#endif
 
     // scout: pay every tile walked this step; a rush resolves many moves in
     // one nle_step, so drain the engine's path rather than crediting only
@@ -1303,7 +1383,13 @@ static float nethack_reward(Nethack* env) {
     }
 
     if (fresh > 0.0f) {
-        if ((ready || dn == NH_DNUM_SOKOBAN) && floor == env->prev_floor) r += env->scout_coef * fresh;
+        if ((ready || dn == NH_DNUM_SOKOBAN) && floor == env->prev_floor) {
+            float d = env->scout_coef * fresh;
+            r += d;
+#ifdef NH_AUDIT_HOOKS
+            env->rew_comp[6] += d;
+#endif
+        }
         env->stats.new_tiles += touched;
     }
 
@@ -1313,7 +1399,11 @@ static float nethack_reward(Nethack* env) {
     if ((int)ac < env->stats.min_ac) {
         if (env->ac_coef > 0.0f && (int)ac >= -20) {
             int delta = env->stats.min_ac - (int)ac;
-            r += env->ac_coef * (float)delta;
+            float d = env->ac_coef * (float)delta;
+            r += d;
+#ifdef NH_AUDIT_HOOKS
+            env->rew_comp[7] += d;
+#endif
         }
         env->stats.min_ac = (int)ac;
     }
@@ -1321,15 +1411,24 @@ static float nethack_reward(Nethack* env) {
         int fresh_sp = ready ? sp & ~env->special_seen & ~(4 | 8 | 64) : 0;
         env->special_seen |= sp;
         if (fresh_sp && env->special_coef > 0.0f) {
-            r += env->special_coef * (float)__builtin_popcount((unsigned)fresh_sp);
+            float d = env->special_coef * (float)__builtin_popcount((unsigned)fresh_sp);
+            r += d;
+#ifdef NH_AUDIT_HOOKS
+            env->rew_comp[8] += d;
+#endif
         }
         // Craftax-style monotonic gear-slot coverage milestones (armor slots + ring/amulet)
         uint16_t now_gear = nethack_worn_gear_bits(env);
         uint16_t new_gear = (uint16_t)(now_gear & ~env->paid.gear_bits);
         if (new_gear) {
             env->paid.gear_bits |= new_gear;
-            if (ready && env->gear_coef > 0.0f)
-                r += env->gear_coef * (float)__builtin_popcount((unsigned)new_gear);
+            if (ready && env->gear_coef > 0.0f) {
+                float d = env->gear_coef * (float)__builtin_popcount((unsigned)new_gear);
+                r += d;
+#ifdef NH_AUDIT_HOOKS
+                env->rew_comp[9] += d;
+#endif
+            }
         }
         // Craftax-style monotonic item discovery milestones (capped at +25/ep)
         if (env->disc_coef > 0.0f && ready) {
@@ -1337,7 +1436,11 @@ static float nethack_reward(Nethack* env) {
             int dcap = env->disc0 + 25;
             if (dnow > dcap) dnow = dcap;
             if (dnow > env->paid.disc) {
-                r += env->disc_coef * (float)(dnow - env->paid.disc);
+                float d = env->disc_coef * (float)(dnow - env->paid.disc);
+                r += d;
+#ifdef NH_AUDIT_HOOKS
+                env->rew_comp[10] += d;
+#endif
                 env->paid.disc = dnow;
             }
         }
@@ -1346,8 +1449,13 @@ static float nethack_reward(Nethack* env) {
         uint16_t new_intr = (uint16_t)(now_intr & ~env->paid.intr_bits);
         if (new_intr) {
             env->paid.intr_bits |= new_intr;
-            if (ready && env->surv_coef > 0.0f)
-                r += env->surv_coef * (float)__builtin_popcount((unsigned)new_intr);
+            if (ready && env->surv_coef > 0.0f) {
+                float d = env->surv_coef * (float)__builtin_popcount((unsigned)new_intr);
+                r += d;
+#ifdef NH_AUDIT_HOOKS
+                env->rew_comp[11] += d;
+#endif
+            }
         }
         if (env->surv_coef > 0.0f && ready && env->stats.max_depth >= 3
             && env->paid.surv_saves < 3 && env->prev_time > time_before
@@ -1366,6 +1474,9 @@ static float nethack_reward(Nethack* env) {
                     && hng_now < NETHACK_HUNGER_WEAK;
                 if (hp_save || hng_save) {
                     r += env->surv_coef;
+#ifdef NH_AUDIT_HOOKS
+                    env->rew_comp[11] += env->surv_coef;
+#endif
                     env->paid.surv_saves++;
                     env->paid.last_save_t = env->prev_time;
                 }
@@ -1445,6 +1556,7 @@ static void nethack_do_reset(Nethack* env) {
     env->pool_bursted = 0;
     env->pool_pending = 0;
     env->seed = env->seed * 6364136223846793005UL + 1442695040888963407UL;
+    NH_AUDIT_ON_SEED(env);
     nethack_start_game(env);
 
     NhSnap* chosen = env->slots ? nh_pool_claim(env) : NULL;
@@ -1584,6 +1696,7 @@ static void nethack_do_reset(Nethack* env) {
     }
     env->stall_ctr = 0;
     nethack_pack_obs(env);
+    NH_AUDIT_ON_RESET(env);
 }
 
 // stepping
@@ -1755,12 +1868,16 @@ void puf_step(Nethack* env) {
     long time_before = env->blstats[NLE_BL_TIME];
     long hx0 = env->blstats[NLE_BL_X], hy0 = env->blstats[NLE_BL_Y], hd0 = env->blstats[NLE_BL_DEPTH];
     int bad_pick = 0;
+    NH_AUDIT_ON_BEFORE_STEP(env, verb, slot, dirkey);
     env->ctx->soko_fills = env->ctx->soko_solved = 0;
     nethack_execute(env, verb, slot, dirkey, &bad_pick);
 
     env->prev_action = verb;
     env->prev_dir = dh >= 0 ? (int)env->agents[0].actions[13 + dh] : -1;
     nethack_track_cant_hold(env); // before prompt handling blanks the message
+#ifdef NH_AUDIT_HOOKS
+    snprintf(env->audit_msg, sizeof(env->audit_msg), "%s", env->message ? (const char*)env->message : "");
+#endif
     nethack_handle_prompts(env);
     if (!env->obs.done) nle_obs_refresh(env->ctx, &env->obs);
     // zero-time memory: no clock, no move = refused, whatever the message said
@@ -1786,6 +1903,7 @@ void puf_step(Nethack* env) {
     float reward = nethack_reward(env);
     env->agents[0].rewards[0] = reward;
     env->stats.ret += reward;
+    NH_AUDIT_ON_LIVE_STEP(env, verb, bad_pick, time_before, reward);
 
     int step_cap = (env->in_practice && env->pool_max_steps > 0)
                    ? env->pool_max_steps : NETHACK_MAX_EPISODE_STEPS;
@@ -1890,8 +2008,13 @@ void puf_step(Nethack* env) {
             }
             nethack_add_log(env, env->obs.done ? env->obs.how_done : -1);
         }
+        NH_AUDIT_ON_DONE(env, env->obs.done ? env->obs.how_done : -1);
         // eager same-thread reset: the terminal step returns the fresh obs
+#ifdef NH_AUDIT_HOOKS
+        if (!env->audit_skip_reset) nethack_do_reset(env);
+#else
         nethack_do_reset(env);
+#endif
     } else {
         nethack_pack_obs(env);
         if (normal_source && !won && ready_now && !nh_anneal_finished(g_nh)) {
