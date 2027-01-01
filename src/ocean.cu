@@ -98,7 +98,7 @@ static int custom_rnd_input_size(int obs_size) {
 
 static void custom_rnd_features(float* x, const unsigned char* obs, const int* kept_idx,
     int n, cudaStream_t stream) {
-    nh_rnd_features_kernel<<<n, BLOCK_SIZE, 0, stream>>>(x, obs, kept_idx, nh_terrc_lut_dev);
+    nh_rnd_features_kernel<<<n, BLOCK_SIZE, 0, stream>>>(x, obs, kept_idx);
 }
 #else
 __global__ void rnd_raw_features_kernel(

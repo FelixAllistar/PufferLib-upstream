@@ -321,6 +321,10 @@ typedef struct {
     float ent_coef;
     float min_ent_coef_ratio;
     bool anneal_ent_coef;
+    float uniform_kl_coef;
+    float uniform_kl_anneal_start;
+    float uniform_kl_anneal_end;
+    float min_uniform_kl_coef_ratio;
     float gamma;
     float gae_lambda;
     bool vtrace;
@@ -467,6 +471,9 @@ struct VecEnv {
     int num_workers;
     // GPU log reduce scratch (unused on CPU)
     float* log_scratch;
+    // Per-env eval episode quota (NULL in train); GPU uses eval_log
+    int* eval_quota;
+    Log* eval_log;
 };
 
 struct EnvBuf {
@@ -537,6 +544,7 @@ const char* LOSS_NAMES[] = {
     "loss/kl",
     "loss/clipfrac",
     "importance",
+    "loss/uniform_kl",
 };
 
 typedef struct {
@@ -998,7 +1006,7 @@ constexpr int LOG_NF = (int)(sizeof(Log) / sizeof(float));
 
 // Shared host/device: fold Log into float acc; optionally clear the source.
 __host__ __device__ static inline void log_accum(float* acc, Log* log, int clear) {
-    if (log->n != 0.0f) {
+    if (acc && log->n != 0.0f) {
         const float* el = (const float*)log;
         for (int j = 0; j < LOG_NF; j++) {
             acc[j] += el[j];
@@ -1012,31 +1020,52 @@ __host__ __device__ static inline void log_accum(float* acc, Log* log, int clear
     }
 }
 
-__global__ void log_reduce(Env* envs,
-        float* out, int total_agents, int clear) {
-    extern __shared__ float sh[];
-    int tid = threadIdx.x;
-    float local[LOG_NF] = {};
-    for (int i = tid; i < total_agents / envs->num_agents; i += blockDim.x) {
-        log_accum(local, &envs[i].log, clear);
-    }
-    for (int j = 0; j < LOG_NF; j++) {
-        sh[j * blockDim.x + tid] = local[j];
-    }
-    block_reduce_sum(sh, out, tid, blockDim.x, LOG_NF);
-}
-
-static void env_log_sum(VecEnv* vec, Log* out, int clear) {
-    if (PUF_BACKEND == PUF_GPU) {
-        log_reduce<<<1, 256, LOG_NF * 256 * sizeof(float)>>>(
-            vec->envs, vec->log_scratch, vec->total_agents, clear);
-        cudaMemcpy(out, vec->log_scratch, sizeof(Log), cudaMemcpyDeviceToHost);
+__global__ void eval_log_step(Env* envs, Log* dst, int* quota, int n_envs) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_envs || envs[i].log.n == 0.0f) {
         return;
     }
+    float* acc = dst[i].n < quota[i] ? (float*)&dst[i] : NULL;
+    log_accum(acc, &envs[i].log, 1);
+}
+
+__global__ void log_reduce(Env* envs, Log* eval_log, int* eval_quota,
+        float* out, int n_envs, int clear) {
+    extern __shared__ float sh[];
+    int tid = threadIdx.x;
+    float local[LOG_NF + 1] = {};
+    for (int i = tid; i < n_envs; i += blockDim.x) {
+        Log* src = eval_log ? &eval_log[i] : &envs[i].log;
+        if (eval_quota && src->n >= eval_quota[i]) {
+            local[LOG_NF] += 1.0f;
+        }
+        log_accum(local, src, clear);
+    }
+    for (int j = 0; j < LOG_NF + 1; j++) {
+        sh[j * blockDim.x + tid] = local[j];
+    }
+    block_reduce_sum(sh, out, tid, blockDim.x, LOG_NF + 1);
+}
+
+static int env_log_sum(VecEnv* vec, Log* out, int clear) {
+    if (PUF_BACKEND == PUF_GPU) {
+        float tmp[LOG_NF + 1];
+        log_reduce<<<1, 256, (LOG_NF + 1) * 256 * sizeof(float)>>>(
+            vec->envs, vec->eval_log, vec->eval_quota,
+            vec->log_scratch, vec->size, clear);
+        cudaMemcpy(tmp, vec->log_scratch, sizeof(tmp), cudaMemcpyDeviceToHost);
+        memcpy(out, tmp, sizeof(Log));
+        return (int)tmp[LOG_NF];
+    }
     float* acc = (float*)out;
+    int done = 0;
     for (int i = 0; i < vec->size; i++) {
+        if (vec->eval_quota && vec->envs[i].log.n >= vec->eval_quota[i]) {
+            done++;
+        }
         log_accum(acc, &vec->envs[i].log, clear);
     }
+    return done;
 }
 
 #if PUF_BACKEND != PUF_GPU
@@ -1052,8 +1081,13 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
         vec->envs = puf_vec_create(vec->total_agents, ek,
             p->env.obs.data, p->env.actions.data,
             p->env.rewards.data, p->env.terminals.data);
-        cudaMalloc((void**)&vec->log_scratch, sizeof(Log));
-        cudaMemset(vec->log_scratch, 0, sizeof(Log));
+        int na = 0;
+        cudaMemcpy(&na, &vec->envs->num_agents, sizeof(int),
+            cudaMemcpyDeviceToHost);
+        assert(na > 0 && "GPU env: num_agents must be positive");
+        vec->size = vec->total_agents / na;
+        cudaMalloc((void**)&vec->log_scratch, (LOG_NF + 1) * sizeof(float));
+        cudaMemset(vec->log_scratch, 0, (LOG_NF + 1) * sizeof(float));
         vec->policy_layout[0] = 0;
         vec->policy_layout[1] = vec->agents_per_buf;
         return;
@@ -1257,8 +1291,14 @@ static void* vec_thread_main(void* arg) {
             clock_gettime(CLOCK_MONOTONIC, &t0);
             #pragma omp parallel for schedule(static) num_threads(vec->num_workers)
             for (int i = env_start; i < env_start + env_count; i++) {
+                if (vec->eval_quota && envs[i].log.n >= vec->eval_quota[i]) {
+                    continue;
+                }
                 puf_step(&envs[i]);
             }
+#ifdef PUF_CPU_POST_STEP
+            PUF_CPU_POST_STEP(envs + env_start, env_count);
+#endif
             clock_gettime(CLOCK_MONOTONIC, &t1);
             my_accum[PROF_ENV] += (t1.tv_sec - t0.tv_sec) * 1000.0f
                 + (t1.tv_nsec - t0.tv_nsec) / 1e6f;
@@ -1348,6 +1388,11 @@ static void rollout_start(PuffeRL* p) {
             pufferl_forward_step(p, 0, t, stream);
             cudaEventRecord(ev[base + MODEL_END], stream);
             puf_step(p->vec->envs);
+            if (p->vec->eval_quota) {
+                int nv = p->vec->size;
+                eval_log_step<<<grid_size(nv), BLOCK_SIZE, 0, stream>>>(
+                    p->vec->envs, p->vec->eval_log, p->vec->eval_quota, nv);
+            }
             cudaEventRecord(ev[base + ENV_END], stream);
         }
         if (first) {
@@ -1421,6 +1466,8 @@ static void env_close(VecEnv* vec) {
     if (PUF_BACKEND == PUF_GPU) {
         puf_close(vec->envs);
         cudaFree(vec->log_scratch);
+        cudaFree(vec->eval_quota);
+        cudaFree(vec->eval_log);
         return;
     }
     __atomic_store_n(&vec->shutdown, 1, __ATOMIC_SEQ_CST);
@@ -1430,15 +1477,16 @@ static void env_close(VecEnv* vec) {
     for (int i = 0; i < vec->size; i++) {
         puf_close(&vec->envs[i]);
     }
+    free(vec->eval_quota);
 #ifdef MY_VEC_CLOSE
     my_vec_close(vec->envs);
 #endif
 }
 
-void vec_log(VecEnv* vec, Dict* out, int clear) {
+int vec_log(VecEnv* vec, Dict* out, int clear) {
     Log aggregate = {0};
     float* acc = (float*)&aggregate;
-    env_log_sum(vec, &aggregate, clear);
+    int done = env_log_sum(vec, &aggregate, clear);
 
     float n = aggregate.n;
     Dict env_out = {0};
@@ -1455,6 +1503,7 @@ void vec_log(VecEnv* vec, Dict* out, int clear) {
         dict_set(out, key, env_out.items[i].value);
     }
     dict_clear(&env_out);
+    return done;
 }
 
 static Prec slice_rows(Prec p, int off, int n) {
@@ -1662,7 +1711,7 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         ppo_loss_fwd_bwd(dec, p_logstd, graph,
             pufferl->act_sizes, pufferl->losses,
             hypers->clip_coef, hypers->vf_clip_coef, hypers->vf_coef,
-            pufferl->ppo_bufs.ent_coef,
+            pufferl->ppo_bufs.ent_coef, pufferl->ppo_bufs.uniform_kl_coef,
             pufferl->ppo_bufs, pufferl->is_continuous, stream);
 
         Float grad_logits = pufferl->ppo_bufs.grad_logits;
@@ -1730,6 +1779,26 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     // Host write + H2D stay outside the graph; device ptr is what kernels read.
     cudaMemcpyAsync(pufferl->ppo_bufs.ent_coef, &current_ent_coef,
         sizeof(float), cudaMemcpyHostToDevice, train_stream);
+
+    if (pufferl->ppo_bufs.uniform_kl_coef) {
+        double u = total_epochs > 1 ? (double)current_epoch / (double)(total_epochs - 1) : 1.0;
+        if (u < 0.0) u = 0.0;
+        if (u > 1.0) u = 1.0;
+        double a = hypers->uniform_kl_anneal_start;
+        double ae = hypers->uniform_kl_anneal_end;
+        float min_ukl = hypers->min_uniform_kl_coef_ratio * hypers->uniform_kl_coef;
+        float current_ukl = hypers->uniform_kl_coef;
+        if (ae <= a) {
+            current_ukl = (u < ae) ? hypers->uniform_kl_coef : min_ukl;
+        } else if (u >= ae) {
+            current_ukl = min_ukl;
+        } else if (u >= a) {
+            double s = (u - a) / (ae - a);
+            current_ukl = min_ukl + 0.5f * (hypers->uniform_kl_coef - min_ukl) * (1.0f + (float)cos(M_PI * s));
+        }
+        cudaMemcpyAsync(pufferl->ppo_bufs.uniform_kl_coef, &current_ukl,
+            sizeof(float), cudaMemcpyHostToDevice, train_stream);
+    }
 
     // Upload per-epoch agent permutation outside the graph; synced before reuse below.
     epoch_permutation(pufferl->h_perm, hypers->total_agents, hypers, (uint64_t)current_epoch);
@@ -1878,6 +1947,17 @@ void puf_load_weights_into(Float dst, Prec params,
     int64_t nbytes = numel(dst.shape) * sizeof(float);
     FILE* fp = fopen(path, "rb");
     assert(fp && "failed to open weights for reading");
+    int seek_rc = fseek(fp, 0, SEEK_END);
+    assert(seek_rc == 0 && "failed to seek weights");
+    int64_t fsize = (int64_t)ftell(fp);
+    rewind(fp);
+    if (fsize != nbytes) {
+        fprintf(stderr, "puf_load_weights_into: %s size %lld != expected %lld bytes "
+                "(incompatible architecture or obs/encoder layout?)\n",
+                path, (long long)fsize, (long long)nbytes);
+        fclose(fp);
+        exit(1);
+    }
     char* buf = (char*)malloc(nbytes);
     size_t nread = fread(buf, 1, nbytes, fp);
     fclose(fp);
@@ -1937,6 +2017,10 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .ent_coef = puf_ini_get(ini, "train", "ent_coef"),
         .min_ent_coef_ratio = puf_ini_get(ini, "train", "min_ent_coef_ratio"),
         .anneal_ent_coef = puf_ini_get(ini, "train", "anneal_ent_coef") != 0,
+        .uniform_kl_coef = puf_ini_get(ini, "train", "uniform_kl_coef"),
+        .uniform_kl_anneal_start = puf_ini_get(ini, "train", "uniform_kl_anneal_start"),
+        .uniform_kl_anneal_end = puf_ini_get(ini, "train", "uniform_kl_anneal_end"),
+        .min_uniform_kl_coef_ratio = puf_ini_get(ini, "train", "min_uniform_kl_coef_ratio"),
         .gamma = puf_ini_get(ini, "train", "gamma"),
         .gae_lambda = puf_ini_get(ini, "train", "gae_lambda"),
         .vtrace = puf_ini_get(ini, "train", "vtrace") != 0,
@@ -2150,8 +2234,28 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
 #endif
     register_rollout_buffers(&pufferl->train_rollouts,
         acts, total_agents, horizon, input_size, num_action_heads, act_n);
+    assert(isfinite(hypers.uniform_kl_coef) && hypers.uniform_kl_coef >= 0.0f
+        && "train.uniform_kl_coef must be finite and >= 0");
+    bool use_uniform_kl = hypers.uniform_kl_coef > 0.0f;
+    if (use_uniform_kl) {
+        assert(!is_continuous && "uniform_kl_coef supports discrete actions only");
+        assert(isfinite(hypers.uniform_kl_anneal_start)
+            && isfinite(hypers.uniform_kl_anneal_end)
+            && hypers.uniform_kl_anneal_start >= 0.0f
+            && hypers.uniform_kl_anneal_end <= 1.0f
+            && hypers.uniform_kl_anneal_start <= hypers.uniform_kl_anneal_end
+            && isfinite(hypers.min_uniform_kl_coef_ratio)
+            && hypers.min_uniform_kl_coef_ratio >= 0.0f
+            && hypers.min_uniform_kl_coef_ratio <= 1.0f
+            && "uniform_kl schedule params must satisfy 0<=start<=end<=1 and 0<=min_ratio<=1");
+    }
     register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,
-        hypers.horizon, decoder_output_size, is_continuous);
+        hypers.horizon, decoder_output_size, is_continuous, use_uniform_kl);
+    if (use_uniform_kl) {
+        cudaError_t err = cudaMemcpy(pufferl->ppo_bufs.uniform_kl_coef,
+            &hypers.uniform_kl_coef, sizeof(float), cudaMemcpyHostToDevice);
+        assert(err == cudaSuccess && "uniform_kl_coef cudaMemcpy failed");
+    }
     pufferl->train_state = {.shape = {num_layers, total_agents, hidden_size}};
     alloc_register(acts, &pufferl->train_state);
 
@@ -2276,6 +2380,10 @@ void close_pufferl(PuffeRL* p) {
     }
     nvmlShutdown();
     env_close(p->vec);
+    if (p->ppo_bufs.uniform_kl_coef) {
+        cudaFree(p->ppo_bufs.uniform_kl_coef);
+        p->ppo_bufs.uniform_kl_coef = NULL;
+    }
     cudaFreeHost(p->h_perm);
 }
 
@@ -2910,11 +3018,11 @@ void log_util(PuffeRL* p, Dict* out) {
     dict_set(out, "util/cpu_mem_gb", (double)rss_kb / (1024.0 * 1024.0));
 }
 
-void trainer_eval_log(PuffeRL* p, Dict* out) {
+int trainer_eval_log(PuffeRL* p, Dict* out) {
     p->last_log_time = wall_clock();
     p->last_log_step = p->global_step;
     log_util(p, out);
-    vec_log(p->vec, out, 0);
+    return vec_log(p->vec, out, 0);
 }
 
 // One dict copy per train log (+ optional final snapshot). Capacity fixed at
@@ -3128,6 +3236,9 @@ void run_sweep(Ini* ini, const char* exe_path) {
 
         float min_v = dict_get(dict, "min");
         float max_v = dict_get(dict, "max");
+        if (min_v == max_v) {
+            continue;
+        }
         const char* scale_s = dict_get_str(dict, "scale");
         float scale;
         if (strcmp(scale_s, "auto") == 0) {
@@ -3445,9 +3556,32 @@ static EvalResult eval_loop(Ini* ini, PuffeRL* p, int mode, int verbose,
     sweep_metric_key(ini, metric_key, sizeof(metric_key));
     EvalResult result = {0};
     if (!render) {
-        Dict wipe = {0};
-        vec_log(p->vec, &wipe, 1);
-        dict_clear(&wipe);
+        VecEnv* v = p->vec;
+        int nv = v->size;
+        int* q = (int*)malloc(nv * sizeof(int));
+        int base = eval_episodes / nv;
+        int rem = eval_episodes % nv;
+        for (int i = 0; i < nv; i++) {
+            q[i] = base + (i < rem);
+        }
+        if (PUF_BACKEND == PUF_GPU) {
+            if (!v->eval_quota) {
+                cudaMalloc((void**)&v->eval_quota, nv * sizeof(int));
+                cudaMalloc((void**)&v->eval_log, nv * sizeof(Log));
+            }
+            cudaMemcpy(v->eval_quota, q, nv * sizeof(int),
+                cudaMemcpyHostToDevice);
+            cudaMemset(v->eval_log, 0, nv * sizeof(Log));
+            free(q);
+            log_reduce<<<1, 256, (LOG_NF + 1) * 256 * sizeof(float)>>>(
+                v->envs, NULL, NULL, v->log_scratch, nv, 1);
+            cudaStreamSynchronize(0);
+        } else {
+            free(v->eval_quota);
+            v->eval_quota = q;
+            Log wipe = {0};
+            env_log_sum(v, &wipe, 1);
+        }
     }
     uint8_t* eval_buf = NULL;
     uint64_t ep_id = 0;
@@ -3497,7 +3631,7 @@ static EvalResult eval_loop(Ini* ini, PuffeRL* p, int mode, int verbose,
             }
         }
         Dict el = {0};
-        trainer_eval_log(p, &el);
+        int done = trainer_eval_log(p, &el);
         if (board) {
             for (int i = 0; i < el.size; i++) {
                 const char* k = el.items[i].key;
@@ -3517,17 +3651,20 @@ static EvalResult eval_loop(Ini* ini, PuffeRL* p, int mode, int verbose,
             dict_clear(&el);
             continue;
         }
-        long n = dict_get(&el, "env/n");
-        if (n < eval_episodes) {
+        if (done < p->vec->size) {
             dict_clear(&el);
             continue;
         }
+        long n = dict_get(&el, "env/n");
         if (verbose) {
             puf_dashboard_print(ini, p, show, board ? epoch : 0);
         }
         DictItem* m = dict_find(&el, metric_key);
-        result.score = match ? dict_get(&el, "env/policy_0_score")
-            : (m ? m->value : dict_get(&el, "env/score"));
+        if (!match && !m) {
+            fprintf(stderr, "eval_loop: configured sweep metric '%s' missing from env log\n", metric_key);
+            exit(1);
+        }
+        result.score = match ? dict_get(&el, "env/policy_0_score") : m->value;
         result.perf = dict_get(&el, "env/perf");
         if (match) {
             result.draw = dict_get(&el, "env/draw_rate");
@@ -3540,6 +3677,9 @@ static EvalResult eval_loop(Ini* ini, PuffeRL* p, int mode, int verbose,
 }
 
 static PuffeRL* eval_make(Ini* ini, TrainContext* ctx, int mode, int render) {
+    if (dict_find(puf_ini_section(ini, "env", 0), "pool")) {
+        puf_ini_put(ini, "env.pool", "0");
+    }
     int match = mode == EVAL_MATCH;
     long eval_agents = puf_ini_get(ini, "base", "eval_agents");
     if (render) {
@@ -3784,6 +3924,11 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     }
 
     for (long epoch = pufferl->epoch; epoch < train_epochs; epoch++) {
+#ifdef PUF_SET_TRAIN_PROGRESS
+        PUF_SET_TRAIN_PROGRESS(total_timesteps > 0
+            ? (double)(pufferl->global_step * pufferl->hypers.world_size) / (double)total_timesteps
+            : 0.0);
+#endif
         if (pufferl->hypers.async) {
             // Cleanba 2-slot: warmup fills slot 0; then collect into write
             // while training the other slot (exactly one epoch old).
@@ -4053,6 +4198,17 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     // child vec workers in BUF_RUNNING/BUF_WAITING while rank 0 waitpid()s
     // (and previously poisoned rank-0 CUDA graphs if children exited early).
     close_pufferl(pufferl);
+    // Write resolved training INI BEFORE final eval mutates total_agents / pool / load_model_path (P1.5).
+    char log_path[4096];
+    snprintf(log_path, sizeof(log_path), "%s/%s.ini", log_dir, run_id);
+    if (ctx->artifact_owner) {
+        FILE* fp = fopen(log_path, "w");
+        assert(fp && "failed to open log for writing");
+        fprintf(fp, "# PufferLib log v1\n");
+        puf_ini_write(fp, ini);
+        fclose(fp);
+    }
+
     if (ctx->artifact_owner && !early_stopped && !bot_ladder && !pool_eval
             && eval_episodes > 0 && eval_ckpt[0]) {
         puf_ini_put(ini, "base.load_model_path", eval_ckpt);
@@ -4068,16 +4224,6 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             &last_log, eval_epoch, NULL);
         result.score = result.scores[result.points - 1] = r.score;
         close_pufferl(ep);
-    }
-
-    char log_path[4096];
-    snprintf(log_path, sizeof(log_path), "%s/%s.ini", log_dir, run_id);
-    if (ctx->artifact_owner) {
-        FILE* fp = fopen(log_path, "w");
-        assert(fp && "failed to open log for writing");
-        fprintf(fp, "# PufferLib log v1\n");
-        puf_ini_write(fp, ini);
-        fclose(fp);
     }
 
     // Final Protein point (points=1): bot ladder > pool match > train curve.

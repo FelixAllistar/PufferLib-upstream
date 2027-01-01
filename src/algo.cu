@@ -1212,8 +1212,8 @@ __device__ __forceinline__ float safe_continuous_logstd(const precision_t* logst
 enum LossIdx {
     LOSS_PG = 0, LOSS_VF = 1, LOSS_ENT = 2, LOSS_TOTAL = 3,
     LOSS_OLD_APPROX_KL = 4, LOSS_APPROX_KL = 5, LOSS_CLIPFRAC = 6,
-    LOSS_IMP = 7,
-    LOSS_N = 8, NUM_LOSSES = 9,
+    LOSS_IMP = 7, LOSS_UNIFORM_KL = 8,
+    LOSS_N = 9, NUM_LOSSES = 10,
 };
 
 constexpr int PPO_THREADS = 256;
@@ -1262,6 +1262,7 @@ struct PPOKernelArgs {
     int num_atns;
     float clip_coef, vf_clip_coef, vf_coef;
     const float* ent_coef;  // device ptr — host by-value bakes into CUDA graphs
+    const float* uniform_kl_coef; // device ptr for annealed legal-action Forward KL to uniform (NULL when off)
     int T_seq, A_total, N;
     bool is_continuous;
 };
@@ -1270,9 +1271,11 @@ struct PPOBufs {
     Float grad_logits, grad_values, grad_logstd;
     Float ppo_partials;
     float* ent_coef;     // device scalar (graphs cannot bake host by-value)
+    float* uniform_kl_coef; // NULL when uniform_kl_coef == 0
 };
 
-void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_total, bool is_continuous) {
+void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_total,
+        bool is_continuous, bool uniform_kl = false) {
     long total = (long)N * T;
     int ppo_grid = ((int)total + PPO_THREADS - 1) / PPO_THREADS;
     bufs = (PPOBufs){
@@ -1281,6 +1284,7 @@ void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_t
         .grad_logstd = {.shape = {N, T, A_total}},
         .ppo_partials = {.shape = {ppo_grid * LOSS_N}},
         .ent_coef = NULL,
+        .uniform_kl_coef = NULL,
     };
     alloc_register(alloc, &bufs.grad_logits);
     alloc_register(alloc, &bufs.grad_values);
@@ -1289,6 +1293,10 @@ void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_t
     }
     alloc_register(alloc, &bufs.ppo_partials);
     cudaMalloc((void**)&bufs.ent_coef, sizeof(float));
+    if (uniform_kl) {
+        cudaError_t err = cudaMalloc((void**)&bufs.uniform_kl_coef, sizeof(float));
+        assert(err == cudaSuccess && "uniform_kl_coef cudaMalloc failed");
+    }
 }
 
 // Discrete only. mask is always present (env mask or synthetic all-ones).
@@ -1476,6 +1484,8 @@ __global__ void ppo_loss_compute(
         }
         float d_new_logp = d_ratio * ratio;
         float total_entropy = 0.0f;
+        float uniform_kl_coef = a.uniform_kl_coef ? *a.uniform_kl_coef : 0.0f;
+        float total_uniform_kl = 0.0f;
 
         if (a.is_continuous) {
             for (int h = 0; h < a.num_atns; ++h) {
@@ -1512,11 +1522,23 @@ __global__ void ppo_loss_compute(
 #endif
                 int act = (int)g.actions[nt * a.num_atns + h];
                 float ent = 0.0f;
+                int K_legal = 0;
+                float sum_legal_logp = 0.0f;
                 for (int j = 0; j < A; ++j) {
                     float logp = a.grad_logits[at_base + logits_offset + j];
                     ent -= __expf(logp) * logp;
+                    if (a.uniform_kl_coef &&
+                            to_float(a.action_mask[at_base + logits_offset + j]) != 0.0f) {
+                        K_legal++;
+                        sum_legal_logp += logp;
+                    }
                 }
                 total_entropy += ent;
+                float inv_K_legal = (a.uniform_kl_coef && K_legal > 1)
+                    ? (1.0f / (float)K_legal) : 0.0f;
+                if (inv_K_legal > 0.0f) {
+                    total_uniform_kl += (-sum_legal_logp * inv_K_legal - logf((float)K_legal));
+                }
 #ifdef PUFFER_NETHACK
                 float d_logp = d_new_logp;
                 if (h == 0) {
@@ -1532,16 +1554,20 @@ __global__ void ppo_loss_compute(
                 for (int j = 0; j < A; ++j) {
                     float logp = a.grad_logits[at_base + logits_offset + j];
                     float p = __expf(logp);
-                    a.grad_logits[at_base + logits_offset + j] =
-                        ((j == act ? 1.0f : 0.0f) - p) * d_logp
+                    float grad = ((j == act ? 1.0f : 0.0f) - p) * d_logp
                         + d_entropy_term * p * (-ent - logp);
+                    if (uniform_kl_coef > 0.0f && inv_K_legal > 0.0f &&
+                            to_float(a.action_mask[at_base + logits_offset + j]) != 0.0f) {
+                        grad += inv_NT * uniform_kl_coef * (p - inv_K_legal);
+                    }
+                    a.grad_logits[at_base + logits_offset + j] = grad;
                 }
                 logits_offset += A;
             }
         }
 
         float thread_loss = (pg_loss + a.vf_coef * v_loss
-            - ent_coef * total_entropy) * inv_NT;
+            - ent_coef * total_entropy + uniform_kl_coef * total_uniform_kl) * inv_NT;
 
         block_losses[LOSS_PG][tid] = pg_loss * inv_NT;
         block_losses[LOSS_VF][tid] = v_loss * inv_NT;
@@ -1552,6 +1578,7 @@ __global__ void ppo_loss_compute(
         block_losses[LOSS_CLIPFRAC][tid] =
             (fabsf(ratio - 1.0f) > a.clip_coef ? 1.0f : 0.0f) * inv_NT;
         block_losses[LOSS_IMP][tid] = ratio * inv_NT;
+        block_losses[LOSS_UNIFORM_KL][tid] = total_uniform_kl * inv_NT;
     }
 
     block_reduce_sum(&block_losses[0][0], &ppo_partials[blockIdx.x * LOSS_N],
@@ -1579,7 +1606,8 @@ void ppo_loss_fwd_bwd(
         Prec& logstd,     // continuous logstd or empty
         TrainGraph& graph,
         int* act_sizes, float* losses_acc,
-        float clip_coef, float vf_clip_coef, float vf_coef, const float* ent_coef,
+        float clip_coef, float vf_clip_coef, float vf_coef,
+        const float* ent_coef, const float* uniform_kl_coef,
         PPOBufs& bufs, bool is_continuous,
         cudaStream_t stream) {
     int N = dec_out.shape[0], T = dec_out.shape[1], fused_cols = dec_out.shape[2];
@@ -1609,6 +1637,7 @@ void ppo_loss_fwd_bwd(
         .clip_coef = clip_coef, .vf_clip_coef = vf_clip_coef,
         .vf_coef = vf_coef,
         .ent_coef = ent_coef,
+        .uniform_kl_coef = uniform_kl_coef,
         .T_seq = T, .A_total = A_total, .N = N,
         .is_continuous = is_continuous,
     };
