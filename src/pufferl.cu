@@ -2016,6 +2016,9 @@ void pufferl_load_policy(PuffeRL* pufferl, int i, const char* path) {
     Policy* pol = &pufferl->policies[i];
     puf_load_weights_into(pol->master_weights, pol->param,
         pufferl->default_stream, path);
+    if (i == 0 && pufferl->hypers.async) {
+        puf_copy(&pufferl->actor_param, &pol->param, pufferl->default_stream);
+    }
     cudaDeviceSynchronize();
 }
 
@@ -3952,6 +3955,20 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         pufferl->global_step = pufferl->last_log_step = step;
         fprintf(stderr, "[resume] resumed step %ld (rnd=%d byol=%d)\n",
             step, pufferl->rnd != NULL, pufferl->byol != NULL);
+    } else if (!use_selfplay) {
+        char init_path[4096];
+        const char* path = puf_checkpoint_path_key(ini, "load_model_path",
+            init_path, sizeof(init_path));
+        if (path) {
+            pufferl_load_policy(pufferl, 0, path);
+            if (pufferl->byol) {
+                byol_repr_ema(pufferl->byol, pufferl->policies[0].master_weights.data,
+                    0.0f, pufferl->default_stream);
+                cudaStreamSynchronize(pufferl->default_stream);
+            }
+            fprintf(stderr, "[finetune] loaded %s (byol_ema_synced=%d)\n",
+                path, pufferl->byol != NULL);
+        }
     }
     long checkpoint_interval = puf_ini_get(ini, "base", "checkpoint_interval");
     char target_key[128];
