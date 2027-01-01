@@ -1,0 +1,498 @@
+/* Forced late-game NetHack state & edge-case stress harness (uses ph_build / nle_build).
+ * Synthesizes unseen zones (Medusa, Castle, Sokoban, Quest, Gehennom, Vlad, Wizard,
+ * Sanctum, Elemental/Astral Planes) + trap/weight/cursed/reward-hack probes to catch
+ * obs blindness, action-mask deadlocks, and reward exploits BEFORE billion-step training.
+ */
+#define NH_AUDIT_HOOKS 1
+
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nethack.h"
+
+extern int nle_build(nle_ctx_t*, nle_obs*, const char*, char*, size_t);
+
+/* Minimal audit stubs so NH_AUDIT_HOOKS exposes env->rew_comp[14] */
+static void nh_audit_on_seed(Env* env) {}
+static void nh_audit_on_reset(Env* env) {}
+static void nh_audit_on_before_step(Env* env, int v, int s, int d) {}
+static void nh_audit_on_live_step(Env* env, int v, int b, long t, float r) {}
+static void nh_audit_on_done(Env* env, int h) {}
+
+static int read_i32_le(const unsigned char* p) {
+    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8)
+               | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (int32_t)v;
+}
+
+static void make_env(Env* env, unsigned seed) {
+    memset(env, 0, sizeof(*env));
+    env->rng = seed;
+    env->num_agents = 1;
+    int act_sizes[] = ACT_SIZES;
+    int act_n = 0;
+    for (int i = 0; i < NUM_ATNS; i++) act_n += act_sizes[i];
+    env->agents[0].observations = (unsigned char*)calloc(NETHACK_OBS_SIZE, 1);
+    env->agents[0].action_mask = (unsigned char*)calloc((size_t)act_n, 1);
+    env->agents[0].actions = (float*)calloc(NUM_ATNS, sizeof(float));
+    env->agents[0].rewards = (float*)calloc(1, sizeof(float));
+    env->agents[0].terminals = (float*)calloc(1, sizeof(float));
+
+    init(env);
+    env->multi_role = 0;
+    env->role_valkyrie = 1;
+    env->mask_run = 1;
+    env->mask_search20 = 1;
+    env->pool = 0;
+    env->exp_coef = 0.008f;
+    env->xp_coef = 0.95f;
+    env->descent_coef = 0.65f;
+    env->floor_coef = 0.18f;
+    env->scout_coef = 0.005f;
+    env->ac_coef = 0.34f;
+    env->special_coef = 0.12f;
+    env->gear_coef = 0.032f;
+    env->disc_coef = 0.099f;
+    env->surv_coef = 0.60f;
+    env->death_penalty = -0.327f;
+    nethack_sync_buffers(env);
+    env->pending_reset = 0;
+    nethack_do_reset(env);
+}
+
+static void free_env(Env* env) {
+    puf_close(env);
+    free(env->agents[0].observations);
+    free(env->agents[0].action_mask);
+    free(env->agents[0].actions);
+    free(env->agents[0].rewards);
+    free(env->agents[0].terminals);
+}
+
+static int apply_spec(Env* env, const char* spec) {
+    char err[256] = "";
+    int rc = nle_build(env->ctx, &env->obs, spec, err, sizeof(err));
+    if (rc != 0) {
+        fprintf(stderr, "  [BUILD ERR rc=%d] %s\n", rc, err);
+        return -1;
+    }
+    nethack_drain_prompts(env);
+    nle_obs_refresh(env->ctx, &env->obs);
+    env->prev_score = env->blstats[NLE_BL_SCORE];
+    env->prev_exp = env->blstats[NLE_BL_EXP];
+    env->prev_time = env->blstats[NLE_BL_TIME];
+    env->prev_depth = (int)env->blstats[NLE_BL_DEPTH];
+    env->prev_floor = (unsigned)(env->blstats[NLE_BL_DNUM] << 8 | env->blstats[NLE_BL_DLEVEL]);
+    env->stats.max_depth = env->prev_depth;
+    env->stats.max_xp = (int)env->blstats[NLE_BL_XP];
+    env->stats.min_ac = (int)env->blstats[NLE_BL_AC];
+    nethack_pack_obs(env);
+    nethack_compute_mask(env);
+    return 0;
+}
+
+typedef struct {
+    const char* name;
+    const char* spec;
+} Scenario;
+
+static void inspect_scenario(const Scenario* sc, unsigned seed) {
+    Env* env_p = (Env*)calloc(1, sizeof(Env));
+    make_env(env_p, seed);
+    Env* e_ref = env_p;
+    if (apply_spec(e_ref, sc->spec) != 0) {
+        printf("FAIL  %-18s build failed\n", sc->name);
+        free_env(e_ref);
+        free(e_ref);
+        return;
+    }
+    const unsigned char* obs = (const unsigned char*)e_ref->agents[0].observations;
+    const unsigned char* ex = obs + NETHACK_OFF_EXTRA;
+    const unsigned char* mask = e_ref->agents[0].action_mask;
+
+    int dn = (int)e_ref->blstats[NLE_BL_DNUM];
+    int dl = (int)e_ref->blstats[NLE_BL_DLEVEL];
+    int depth = (int)e_ref->blstats[NLE_BL_DEPTH];
+    int ac = (int)e_ref->blstats[NLE_BL_AC];
+    int xl = (int)e_ref->blstats[NLE_BL_XP];
+    int wt_raw = read_i32_le(ex + 4 * NETHACK_EXTRA_WEIGHT_RAW);
+    int wt_pct = read_i32_le(ex + 4 * NETHACK_EXTRA_WEIGHT);
+    int inv_n = read_i32_le(ex + 4 * NETHACK_EXTRA_INVN);
+    int utrap = read_i32_le(ex + 4 * NETHACK_EXTRA_UTRAP);
+    int flags = read_i32_le(ex + 4 * NETHACK_EXTRA_FLAGS);
+    unsigned kp = (unsigned)read_i32_le(ex + 4 * NETHACK_EXTRA_INTRINS);
+
+    /* Count glyphs by V8 crop/radar classes across the whole map */
+    int n_water = 0, n_lava = 0, n_ice = 0, n_dbridge = 0, n_air = 0;
+    int n_portal = 0, n_trap = 0, n_boulder = 0, n_dropped_radar = 0, n_other_crop = 0;
+    int first_oth_g = -1;
+    for (int i = 0; i < NH_GRID; i++) {
+        int g = e_ref->glyphs[i];
+        int ci = (g >= NETHACK_GLYPH_CMAP_OFF && g < NETHACK_GLYPH_CMAP_OFF + 96)
+            ? g - NETHACK_GLYPH_CMAP_OFF : -1;
+        if (ci == 32 || ci == 41) n_water++;
+        if (ci == 34) n_lava++;
+        if (ci == 33) n_ice++;
+        if (ci >= 35 && ci <= 38) n_dbridge++;
+        if (ci == 39 || ci == 40) n_air++;
+        if (ci == 58) n_portal++;
+        if (ci >= 42 && ci <= 64 && ci != 58) n_trap++;
+        if (g == NETHACK_GLYPH_BOULDER) n_boulder++;
+        if (g != NETHACK_GLYPH_CMAP_OFF && g != NETHACK_PAD_GLYPH) {
+            if (nethack_terrc_class(g) == 255) n_dropped_radar++;
+            if (nethack_locc_base(g) == 45) {
+                n_other_crop++;
+                if (first_oth_g < 0) first_oth_g = g;
+            }
+        }
+    }
+
+    /* Count TOKT entries */
+    int n_tokt = 0;
+    const unsigned char* tp = obs + NETHACK_OFF_TOKT;
+    for (int k = 0; k < NETHACK_KT; k++) {
+        if (tp[k * NETHACK_TOKT_F] > 0) n_tokt++;
+    }
+    /* Count eqidx filled (armor 7..12) */
+    int n_arm_eq = 0;
+    for (int e = 7; e < 13; e++) {
+        if (obs[NETHACK_OFF_EQIDX + e] < NETHACK_INV_SLOTS) n_arm_eq++;
+    }
+    /* Count legal verbs & legal MOVE dirs */
+    int n_verbs = 0, n_mdirs = 0, n_rdirs = 0;
+    for (int v = 0; v < NETHACK_NUM_ACTIONS; v++) n_verbs += mask[v] != 0;
+    const unsigned char* dirs = mask + NETHACK_NUM_ACTIONS + 12 * NETHACK_INV_SLOTS;
+    for (int d = 0; d < 8; d++) {
+        n_mdirs += dirs[d] != 0;
+        n_rdirs += dirs[8 + d] != 0;
+    }
+
+    /* Run 25 random legal steps to verify zero crashes, zero NaNs, and reward sanity */
+    float r_sum = 0.0f;
+    int zt_steps = 0, steps_run = 0;
+    for (int st = 0; st < 25 && !e_ref->obs.done; st++) {
+        long t0 = e_ref->blstats[NLE_BL_TIME];
+        int legal_v[NETHACK_NUM_ACTIONS], nv = 0;
+        for (int v = 0; v < NETHACK_NUM_ACTIONS; v++) if (mask[v]) legal_v[nv++] = v;
+        if (!nv) break;
+        int v = legal_v[(st * 7 + seed) % nv];
+        memset(e_ref->agents[0].actions, 0, NUM_ATNS * sizeof(float));
+        e_ref->agents[0].actions[0] = (float)v;
+        for (int h = 1; h < NUM_ATNS; h++) {
+            int off = NETHACK_NUM_ACTIONS;
+            int sz = (h <= 12) ? NETHACK_INV_SLOTS : (h <= 18 ? NETHACK_NUM_DIRS : NETHACK_SPELL_SLOTS);
+            if (h <= 12) off += (h - 1) * NETHACK_INV_SLOTS;
+            else if (h <= 18) off += 12 * NETHACK_INV_SLOTS + (h - 13) * NETHACK_NUM_DIRS;
+            else off += 12 * NETHACK_INV_SLOTS + 6 * NETHACK_NUM_DIRS;
+            for (int c = 0; c < sz; c++) {
+                if (mask[off + c]) { e_ref->agents[0].actions[h] = (float)c; break; }
+            }
+        }
+        puf_step(e_ref);
+        r_sum += e_ref->agents[0].rewards[0];
+        if (!e_ref->obs.done && e_ref->blstats[NLE_BL_TIME] == t0) zt_steps++;
+        steps_run++;
+    }
+
+    printf("%-16s dn=%d dl=%2d D=%2d XL=%2d AC=%+3d | wt=%4d(%3d%%) inv=%2d eqArm=%d kp=0x%08x ut=%d fl=%d | "
+           "W=%3d L=%3d I=%2d DB=%d A=%3d P=%d T=%2d(tok=%d) B=%2d | radDrop=%3d crpOth=%2d(g=%d) | "
+           "verbs=%2d mv=%d rn=%d UP=%d DN=%d | 25st: r=%+.2f zt=%d/%d\n",
+           sc->name, dn, dl, depth, xl, ac, wt_raw, wt_pct, inv_n, n_arm_eq, kp, utrap, flags,
+           n_water, n_lava, n_ice, n_dbridge, n_air, n_portal, n_trap, n_tokt, n_boulder,
+           n_dropped_radar, n_other_crop, first_oth_g, n_verbs, n_mdirs, n_rdirs,
+           mask[NETHACK_ACT_UP], mask[NETHACK_ACT_DOWN], r_sum, zt_steps, steps_run);
+    free_env(e_ref);
+    free(e_ref);
+}
+
+static void test_reward_hacks_and_bugs(void) {
+    printf("\n=== REWARD-HACK & LATE-GAME MECHANIC STRESS TESTS ===\n");
+    Env* env = (Env*)calloc(1, sizeof(Env));
+
+    /* 1. Test D1 UP mask with Amulet of Yendor */
+    make_env(env, 701);
+    if (apply_spec(env, "xl 16\nitem the Amulet of Yendor\nlevel doom:1 at up\n") == 0) {
+        int up_ok = env->agents[0].action_mask[NETHACK_ACT_UP];
+        printf("  [TEST 1: D1 UP w/ Amulet] depth=%ld terrain=%d mask[UP]=%d  --> %s\n",
+               env->blstats[NLE_BL_DEPTH], nle_terrain_underfoot(env->ctx), up_ok,
+               up_ok ? "OK" : "BUG: MASKED OFF (BLOCKS ASCENSION TO PLANE OF EARTH!)");
+    }
+    free_env(env);
+
+    /* 2. Test underleveled arrival eating special_seen milestone forever */
+    make_env(env, 702);
+    if (apply_spec(env, "xl 5\nitem worn blessed +2 gray dragon scale mail\nlevel medusa at up\n") == 0) {
+        env->special_seen = 0;
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        float r_early = env->rew_comp[8];
+        int sp_after_early = env->special_seen;
+        printf("  [TEST 2: Underleveled Medusa Arrival] depth=%ld xl=%ld ready=%d sp_seen=0x%x special_rew=%.3f  --> %s\n",
+               env->blstats[NLE_BL_DEPTH], env->blstats[NLE_BL_XP],
+               nh_school_ready((int)env->blstats[NLE_BL_DEPTH], env->blstats[NLE_BL_XP]),
+               sp_after_early, r_early,
+               (sp_after_early & 1) && r_early == 0.0f
+                   ? "BUG: special_seen BIT BURNED WITH 0 REWARD (PERMANENTLY LOST EVEN IF LEVEL UP LATER!)"
+                   : "OK");
+    }
+    free_env(env);
+
+    /* 3. Test wear/takeoff AC & gear_bits farming exploit (10 cycles on 2 armor pieces) */
+    make_env(env, 703);
+    if (apply_spec(env, "xl 10\nitem uncursed +2 leather armor\nitem uncursed +2 helm of brilliance\nlevel doom:2 at up\n") == 0) {
+        float r_init = 0, r_repeat = 0;
+        for (int cyc = 0; cyc < 10 && !env->obs.done; cyc++) {
+            unsigned char* mask = env->agents[0].action_mask;
+            int v = (cyc % 2 == 0 && mask[NETHACK_ACT_WEAR]) ? NETHACK_ACT_WEAR
+                  : (mask[NETHACK_ACT_TAKEOFF] ? NETHACK_ACT_TAKEOFF : NETHACK_ACT_WEAR);
+            if (!mask[v]) break;
+            int head = NETHACK_VERBS[v].head;
+            unsigned char* sl = mask + NETHACK_NUM_ACTIONS + head * NETHACK_INV_SLOTS;
+            int pick = 0;
+            for (int i = 0; i < NETHACK_INV_SLOTS; i++) if (sl[i]) { pick = i; break; }
+            memset(env->agents[0].actions, 0, NUM_ATNS * sizeof(float));
+            env->agents[0].actions[0] = (float)v;
+            env->agents[0].actions[1 + head] = (float)pick;
+            puf_step(env);
+            if (cyc < 4) r_init += env->agents[0].rewards[0];
+            else r_repeat += env->agents[0].rewards[0];
+        }
+        printf("  [TEST 3: Wear/Takeoff Farm Loop (10 cyc)] first4=%.3f next6=%.3f  --> %s\n",
+               r_init, r_repeat, fabsf(r_repeat) < 1e-4f ? "SAFE (monotonic after initial equip)" : "EXPLOITABLE!");
+    }
+    free_env(env);
+
+    /* 4. Test Castle drawbridge / wand of striking / ZAP direction masking */
+    make_env(env, 704);
+    if (apply_spec(env, "xl 16\nitem known uncursed wand of striking\nitem uncursed bugle\nitem worn blessed +2 gray dragon scale mail\nlevel castle at up\n") == 0) {
+        const unsigned char* mask = env->agents[0].action_mask;
+        const unsigned char* zdirs = mask + NETHACK_NUM_ACTIONS + 12 * NETHACK_INV_SLOTS + 3 * 8;
+        int n_z = 0;
+        for (int d = 0; d < 8; d++) n_z += zdirs[d] != 0;
+        printf("  [TEST 4: Castle Drawbridge Tools] mask[ZAP]=%d zap_dirs=%d mask[APPLY]=%d  --> %s\n",
+               mask[NETHACK_ACT_ZAP], n_z, mask[NETHACK_ACT_APPLY],
+               n_z < 8 ? "BUG/LIMIT: ZAP dirs locked to hostile ray only (blocks drawbridge/moats/walls while monster in sight!)" : "OK (all 8 dirs open when no monster in range 8)");
+    }
+    free_env(env);
+
+    /* 5. Test raw weight > 600 + cursed worn + high wand charges + known_props in V8 obs */
+    make_env(env, 705);
+    if (apply_spec(env, "xl 14\nintrinsic disint_res\nintrinsic fire_res\nitem worn cursed +0 cloak of displacement\nitem worn blessed +2 silver dragon scale mail\nitem worn blessed +2 gauntlets of power\nitem known uncursed wand of magic missile\nitem 10 uncursed food rations\nitem 4 uncursed iron chains\nlevel doom:5 at up\n") == 0) {
+        const unsigned char* obs = (const unsigned char*)env->agents[0].observations;
+        const unsigned char* ex = obs + NETHACK_OFF_EXTRA;
+        int wt_raw = read_i32_le(ex + 4 * NETHACK_EXTRA_WEIGHT_RAW);
+        int wt_pct = read_i32_le(ex + 4 * NETHACK_EXTRA_WEIGHT);
+        int flags = read_i32_le(ex + 4 * NETHACK_EXTRA_FLAGS);
+        int inv_n = read_i32_le(ex + 4 * NETHACK_EXTRA_INVN);
+        unsigned kp = (unsigned)read_i32_le(ex + 4 * NETHACK_EXTRA_INTRINS);
+        int nz_wt = 0, max_iw = 0;
+        for (int i = 0; i < NETHACK_INV_SLOTS; i++) {
+            int iw = obs[NETHACK_OFF_INVWT + i] * 4;
+            if (iw > 0) nz_wt++;
+            if (iw > max_iw) max_iw = iw;
+        }
+        int lbl[40];
+        nle_probe_full(env->ctx, lbl, 40);
+        printf("  [TEST 5: V8 Weight/Cursed/Props] wt=%d(%d%%) gt600=%d inv_n=%d nz_item_wt=%d(max=%d) "
+               "disint=%d reflect=%d cursed_lbl=%d\n",
+               wt_raw, wt_pct, (flags & 4) != 0, inv_n, nz_wt, max_iw,
+               (kp >> 8) & 1, (kp >> 12) & 1, lbl[26]);
+    }
+    free_env(env);
+
+    /* 6. Test Bag of Holding (APPLY masked off!) */
+    make_env(env, 706);
+    if (apply_spec(env, "xl 12\nitem blessed bag of holding\nlevel doom:5 at up\n") == 0) {
+        int apply_ok = env->agents[0].action_mask[NETHACK_ACT_APPLY];
+        printf("  [TEST 6: Bag of Holding] mask[APPLY]=%d (NOTE: bags/boxes intentionally masked off — no #loot/bag-put/take macro)\n", apply_ok);
+    }
+    free_env(env);
+
+    /* 7. Test underleveled gear_bits & intr_bits permanent burn */
+    make_env(env, 707);
+    if (apply_spec(env, "xl 2\nintrinsic fire_res\nitem uncursed +1 leather armor\nlevel doom:15 at up\n") == 0) {
+        env->paid.gear_bits = 0;
+        env->paid.intr_bits = 0;
+        unsigned char* mask = env->agents[0].action_mask;
+        int head = NETHACK_VERBS[NETHACK_ACT_WEAR].head;
+        unsigned char* sl = mask + NETHACK_NUM_ACTIONS + head * NETHACK_INV_SLOTS;
+        int pick = 0;
+        for (int i = 0; i < NETHACK_INV_SLOTS; i++) {
+            if (sl[i]) { pick = i; break; }
+        }
+        memset(env->agents[0].actions, 0, NUM_ATNS * sizeof(float));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_WEAR;
+        env->agents[0].actions[1 + head] = (float)pick;
+        puf_step(env);
+        printf("  [TEST 7: Underleveled Gear+Intr Burn] depth=%ld xl=%ld ready=%d paid_gear=0x%x(r=%.3f) paid_intr=0x%x(r=%.3f)  --> %s\n",
+               env->blstats[NLE_BL_DEPTH], env->blstats[NLE_BL_XP],
+               nh_school_ready((int)env->blstats[NLE_BL_DEPTH], env->blstats[NLE_BL_XP]),
+               env->paid.gear_bits, env->rew_comp[9], env->paid.intr_bits, env->rew_comp[11],
+               ((env->paid.gear_bits && env->rew_comp[9] == 0.0f) || (env->paid.intr_bits && env->rew_comp[11] == 0.0f))
+                   ? "BUG: BIT BURNED WITH 0 REWARD WHILE UNDERLEVELED!" : "OK");
+    }
+    free_env(env);
+
+    /* 8. Test ALL 13 ROLES' Quest Home (trees, iron bars, water, lava, ice, portals, crpOth) */
+    printf("\n=== ALL 13 ROLES' QUEST HOME STRESS AUDIT ===\n");
+    static const char* ROLES[13] = {
+        "Arc", "Bar", "Cav", "Hea", "Kni", "Mon", "Pri", "Ran", "Rog", "Sam", "Tou", "Val", "Wiz"
+    };
+    for (int r = 0; r < 13; r++) {
+        char opt[256];
+        snprintf(opt, sizeof(opt), "name:Agent,role:%s,race:human,gender:female,align:lawful,!autopickup,nobones,nolegacy,!status_updates", ROLES[r]);
+        if (strcmp(ROLES[r], "Bar") == 0 || strcmp(ROLES[r], "Rog") == 0 || strcmp(ROLES[r], "Tou") == 0 || strcmp(ROLES[r], "Wiz") == 0 || strcmp(ROLES[r], "Hea") == 0 || strcmp(ROLES[r], "Ran") == 0) {
+            snprintf(opt, sizeof(opt), "name:Agent,role:%s,race:human,gender:female,align:neutral,!autopickup,nobones,nolegacy,!status_updates", ROLES[r]);
+        }
+        if (strcmp(ROLES[r], "Rog") == 0) {
+            snprintf(opt, sizeof(opt), "name:Agent,role:Rog,race:human,gender:female,align:chaotic,!autopickup,nobones,nolegacy,!status_updates");
+        }
+        nethack_options_override = opt;
+        make_env(env, 800 + r);
+        nethack_options_override = NULL;
+        if (apply_spec(env, "xl 14\nquest got_quest 1\nlevel quest:1 at up\n") == 0) {
+            int n_tree = 0, n_bars = 0, n_wat = 0, n_lav = 0, n_ice = 0, n_port = 0, n_trap = 0, n_oth = 0, first_g = -1;
+            for (int i = 0; i < NH_GRID; i++) {
+                int g = env->glyphs[i];
+                if (g == NETHACK_GLYPH_CMAP_OFF + 18) n_tree++;
+                if (g == NETHACK_GLYPH_CMAP_OFF + 17) n_bars++;
+                if (g == NETHACK_GLYPH_CMAP_OFF + 32 || g == NETHACK_GLYPH_CMAP_OFF + 41) n_wat++;
+                if (g == NETHACK_GLYPH_CMAP_OFF + 34) n_lav++;
+                if (g == NETHACK_GLYPH_CMAP_OFF + 33) n_ice++;
+                if (g == NETHACK_GLYPH_CMAP_OFF + 58) n_port++;
+                if (g >= NETHACK_GLYPH_CMAP_OFF + 42 && g <= NETHACK_GLYPH_CMAP_OFF + 64 && g != NETHACK_GLYPH_CMAP_OFF + 58) n_trap++;
+                if (g != NETHACK_GLYPH_CMAP_OFF && g != NETHACK_PAD_GLYPH && nethack_locc_base(g) == 45) {
+                    n_oth++;
+                    if (first_g < 0) first_g = g;
+                }
+            }
+            int px = (int)env->blstats[NLE_BL_X], py = (int)env->blstats[NLE_BL_Y];
+            const unsigned char* dirs = env->agents[0].action_mask + NETHACK_NUM_ACTIONS + 12 * NETHACK_INV_SLOTS;
+            int adj_tb_legal = 0;
+            for (int d = 0; d < 8; d++) {
+                int nx = px + NETHACK_DIR_DX[d], ny = py + NETHACK_DIR_DY[d];
+                if (nx < 0 || nx >= 79 || ny < 0 || ny >= 21) continue;
+                int g = env->glyphs[ny * 79 + nx];
+                if ((g == 2376 || g == 2377) && (dirs[d] || dirs[8 + d])) adj_tb_legal++;
+            }
+            printf("  Quest %-3s: tree=%3d bars=%2d W=%3d L=%3d I=%3d port=%d trap=%2d crpOth=%2d(g=%d) adjTB_legal=%d\n",
+                   ROLES[r], n_tree, n_bars, n_wat, n_lav, n_ice, n_port, n_trap, n_oth, first_g, adj_tb_legal);
+        }
+        free_env(env);
+    }
+
+    /* 8b. Verify V8 RUN ('G'+dir) stops BEFORE seen traps (vs old V7 uppercase VI charging in) */
+    make_env(env, 710);
+    if (apply_spec(env, "xl 8\nlevel soko1 at up\n") == 0) {
+        int run_tested = 0;
+        static const int cdx[4] = {-1, 1, 0, 0}, cdy[4] = {0, 0, -1, 1};
+        static const int cdir[4] = {3, 2, 1, 0}; /* E, W, S, N toward trap */
+        for (int y = 2; y < 19 && !run_tested; y++) {
+            for (int x = 2; x < 77 && !run_tested; x++) {
+                int g = env->glyphs[y * 79 + x];
+                if (g < NETHACK_GLYPH_CMAP_OFF + 42 || g > NETHACK_GLYPH_CMAP_OFF + 64 || g == NETHACK_GLYPH_CMAP_OFF + 58) continue;
+                for (int k = 0; k < 4 && !run_tested; k++) {
+                    int sx = x + 2 * cdx[k], sy = y + 2 * cdy[k];
+                    int mx = x + cdx[k], my = y + cdy[k];
+                    if (sx < 1 || sx >= 78 || sy < 1 || sy >= 20) continue;
+                    int g1 = env->glyphs[sy * 79 + sx], g2 = env->glyphs[my * 79 + mx];
+                    if (g1 >= NETHACK_GLYPH_CMAP_OFF + 19 && g1 <= NETHACK_GLYPH_CMAP_OFF + 22
+                        && g2 >= NETHACK_GLYPH_CMAP_OFF + 19 && g2 <= NETHACK_GLYPH_CMAP_OFF + 22) {
+                        char sp[128];
+                        snprintf(sp, sizeof(sp), "xl 8\nlevel soko1 at %d,%d\n", sx + 1, sy);
+                        Env* e2 = (Env*)calloc(1, sizeof(Env));
+                        make_env(e2, 710);
+                        if (apply_spec(e2, sp) == 0) {
+                            memset(e2->agents[0].actions, 0, NUM_ATNS * sizeof(float));
+                            e2->agents[0].actions[0] = (float)NETHACK_ACT_RUN;
+                            e2->agents[0].actions[1 + 12 + 1] = (float)cdir[k]; /* RUN dir head = 1 */
+                            puf_step(e2);
+                            int ex_x = (int)e2->blstats[NLE_BL_X], ex_y = (int)e2->blstats[NLE_BL_Y];
+                            int stepped_in = (ex_x == x && ex_y == y) || e2->obs.done || e2->blstats[NLE_BL_DLEVEL] != 1;
+                            run_tested = 1;
+                            printf("  [TEST 8b: V8 RUN ('G'+dir) Trap Safety] start=(%d,%d) trap=(%d,%d) end=(%d,%d) dl=%ld  --> %s\n",
+                                   sx, sy, x, y, ex_x, ex_y, e2->blstats[NLE_BL_DLEVEL],
+                                   !stepped_in ? "SAFE (RUN stopped before known trap!)" : "BUG: RUN STEPPED INTO KNOWN TRAP!");
+                        }
+                        free_env(e2);
+                        free(e2);
+                    }
+                }
+            }
+        }
+        if (!run_tested) printf("  [TEST 8b: V8 RUN Trap Safety] skipped (no 2-tile straight approach in soko1)\n");
+    }
+    free_env(env);
+
+    /* 9. Test exp cap past XL 6 */
+    make_env(env, 709);
+    if (apply_spec(env, "xl 12\nitem uncursed +5 gray dragon scale mail\nlevel doom:5 at up\n") == 0) {
+        long exp_now = env->blstats[NLE_BL_EXP];
+        env->prev_exp = 320;
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        printf("  [TEST 9: Exp Cap > XL6] xl=%ld exp=%ld exp_rew_after_320=%.4f  --> %s\n",
+               env->blstats[NLE_BL_XP], exp_now, env->rew_comp[0],
+               env->rew_comp[0] == 0.0f ? "SAFE (capped at 320)" : "BUG: UNBOUNDED EXP FARMING!");
+    }
+    free_env(env);
+
+    /* 10. Test Radar & Crop glyph coverage across ALL 96 CMAP tiles (0..95) */
+    printf("  [TEST 10: V8 Radar & Crop CMAP Coverage Audit (glyphs %d..%d)]\n",
+           NETHACK_GLYPH_CMAP_OFF, NETHACK_GLYPH_CMAP_OFF + 95);
+    int n_rad_drop = 0, n_crp_oth = 0;
+    printf("    Radar-dropped (class=255) terrain/trap/special CMAP indices (24..68):");
+    for (int ci = 24; ci <= 68; ci++) {
+        int g = NETHACK_GLYPH_CMAP_OFF + ci;
+        if (nethack_terrc_class(g) == 255) {
+            printf(" %d", ci);
+            n_rad_drop++;
+        }
+    }
+    printf(" (total=%d)\n", n_rad_drop);
+    printf("    Crop-other (class=45) terrain/trap/special CMAP indices (24..68):");
+    for (int ci = 24; ci <= 68; ci++) {
+        int g = NETHACK_GLYPH_CMAP_OFF + ci;
+        if (nethack_locc_base(g) == 45) {
+            printf(" %d", ci);
+            n_crp_oth++;
+        }
+    }
+    printf(" (total=%d)\n", n_crp_oth);
+    free(env);
+}
+
+int main(void) {
+    static const Scenario scenarios[] = {
+        {"minetn",      "xl 7\nitem worn blessed +2 dwarvish mithril-coat\nlevel minetn at up\n"},
+        {"minend",      "xl 9\nitem worn blessed +2 dwarvish mithril-coat\nlevel minend at up\n"},
+        {"soko1",       "xl 8\nitem 4 uncursed iron chains\nlevel soko1 at up\n"},
+        {"soko4",       "xl 9\nlevel soko4 at up\n"},
+        {"quest_home",  "xl 14\nquest got_quest 1\nlevel quest:1 at up\n"},
+        {"quest_goal",  "xl 15\nquest got_quest 1\nlevel quest:5 at up\n"},
+        {"medusa",      "xl 15\nintrinsic fire_res\nitem worn blessed +2 silver dragon scale mail\nitem worn uncursed boots of levitation\nlevel medusa at up\n"},
+        {"castle",      "xl 16\nitem worn blessed +2 gray dragon scale mail\nitem known uncursed wand of striking\nlevel castle at up\n"},
+        {"valley",      "xl 16\nitem worn blessed +2 gray dragon scale mail\nlevel valley at up\n"},
+        {"orcus",       "xl 18\nintrinsic fire_res\nintrinsic cold_res\nitem worn blessed +2 gray dragon scale mail\nlevel orcus at up\n"},
+        {"juiblex",     "xl 17\nitem worn blessed +2 gray dragon scale mail\nlevel juiblex at up\n"},
+        {"wizard1",     "xl 20\nitem worn blessed +2 gray dragon scale mail\nlevel wizard1 at up\n"},
+        {"vib_sq",      "xl 20\nitem worn blessed +2 gray dragon scale mail\nlevel gehennom:last at up\n"},
+        {"sanctum",     "xl 22\nitem worn blessed +2 gray dragon scale mail\nlevel sanctum at up\n"},
+        {"plane_earth", "xl 22\nitem the Amulet of Yendor\nlevel earth at up\n"},
+        {"plane_air",   "xl 22\nitem the Amulet of Yendor\nitem worn uncursed boots of levitation\nlevel air at up\n"},
+        {"plane_fire",  "xl 22\nintrinsic fire_res\nitem the Amulet of Yendor\nlevel fire at up\n"},
+        {"plane_water", "xl 22\nitem the Amulet of Yendor\nitem worn uncursed amulet of magical breathing\nlevel water at up\n"},
+        {"plane_astral","xl 24\nitem the Amulet of Yendor\nitem worn blessed +2 gray dragon scale mail\nlevel astral at up\n"},
+    };
+    int ns = (int)(sizeof(scenarios) / sizeof(scenarios[0]));
+    printf("=== FORCED LATE-GAME NETHACK ZONE STRESS AUDIT (V8 OBS + MASKS, N=%d ZONES) ===\n", ns);
+    for (int i = 0; i < ns; i++) {
+        inspect_scenario(&scenarios[i], (unsigned)(1000 + i));
+    }
+    test_reward_hacks_and_bugs();
+    return 0;
+}
