@@ -1709,7 +1709,8 @@ static void nethack_execute(Nethack* env, int verb, int slot, int dirkey, int* b
         break;
     case NETHACK_ACT_RUN:
         st->verb_uses[verb]++;
-        nethack_send_key(env, dirkey - 32); // uppercase = run
+        nethack_send_key(env, 'G');
+        nethack_send_key(env, dirkey); // 'G'+dir -> context.run=3 (stops before known traps/doors/monsters)
         break;
     case NETHACK_ACT_DOWN:
         nethack_send_key(env, '>');
