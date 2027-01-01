@@ -67,7 +67,8 @@ static const int NH_F_UTRAP = NH_F_WTRAW + 3;
 static const int NH_F_UTYPE = NH_F_UTRAP + 1;
 static const int NH_F_FLAGS = NH_F_UTYPE + 6;
 static const int NH_F_CURSED_WORN = NH_F_FLAGS + 3;
-static const int NH_BL_FEAT = NH_F_CURSED_WORN + 1; // 172
+static const int NH_F_PRAY = NH_F_CURSED_WORN + 1;
+static const int NH_BL_FEAT = NH_F_PRAY + 2; // 174
 static const int NH_BL_HID = 64;
 static const int NH_INV = NETHACK_INV_SLOTS; // 55
 static const int NH_INV_HID = 16;
@@ -76,7 +77,7 @@ static const int NH_MSG_LEN = NETHACK_MSG_LEN; // 128
 static const int NH_MSG_VOCAB = 1024;
 static const int NH_MSG_LOG2V = 10;
 static const int NH_MSG_HID = 128;
-static const int NH_MSG_CONCAT_OFF = NH_LOC_HID + NH_GLB_HID + NH_BL_HID + NH_BL_FEAT; // 620
+static const int NH_MSG_CONCAT_OFF = NH_LOC_HID + NH_GLB_HID + NH_BL_HID + NH_BL_FEAT; // 622
 static const int NH_SPKEY = NH_INV_HID; // 16
 static const int NH_SPIN = NH_EMBED_DIM + 4; // 36
 static const int NH_MV = 64;
@@ -85,10 +86,10 @@ static const int NH_SPM = NH_MV;
 #define NH_ENT_PARTS 128 // fixed deterministic dW partial blocks (override via -DNH_ENT_PARTS=64|128|256)
 #endif
 static const int NH_SPELL_SLICE = 2 * NH_SPM + 4; // 132
-static const int NH_SPELL_CONCAT_OFF = NH_MSG_CONCAT_OFF + NH_MSG_HID; // 710
+static const int NH_SPELL_CONCAT_OFF = NH_MSG_CONCAT_OFF + NH_MSG_HID; // 750
 static const int NH_IDE_ROLE = 16, NH_IDE_RACE = 8, NH_IDE_GEND = 8, NH_IDE_ALGN = 8;
 static const int NH_IDE_DIM = NH_IDE_ROLE + NH_IDE_RACE + NH_IDE_GEND + NH_IDE_ALGN; // 40
-static const int NH_IDE_CONCAT_OFF = NH_SPELL_CONCAT_OFF + NH_SPELL_SLICE; // 880
+static const int NH_IDE_CONCAT_OFF = NH_SPELL_CONCAT_OFF + NH_SPELL_SLICE; // 882
 static const int NH_V3_MONF = NETHACK_V3_MONF;
 static const int NH_BODY_OFF = NETHACK_GLYPH_BODY_OFF;
 static const int NH_OBJ_LO = NETHACK_GLYPH_OBJ_LO;
@@ -102,21 +103,21 @@ static const int NH_PWORN_DIM = NH_INV_HID; // 16
 static const int NH_PACC_DIM = 10 * NH_PFULL; // 4 acc + 6 armor slots = 420
 static const int NH_PASS_DIM = 2 * NH_PFULL + NH_PWORN_DIM + NH_PACC_DIM; // 520
 static const int NH_MINV_DIM = 2 * NH_MV + NH_PASS_DIM; // 648
-static const int NH_MINV_OFF = NH_IDE_CONCAT_OFF + NH_IDE_DIM; // 920
+static const int NH_MINV_OFF = NH_IDE_CONCAT_OFF + NH_IDE_DIM; // 922
 static const int NH_MLM_DIM = 2 * NH_MV + NH_INV_HID; // 144
-static const int NH_MLM_OFF = NH_MINV_OFF + NH_MINV_DIM; // 1568
+static const int NH_MLM_OFF = NH_MINV_OFF + NH_MINV_DIM; // 1570
 static const int NH_MLI_DIM = 2 * NH_MV + 2 * NH_INV_HID; // 160
-static const int NH_MLI_OFF = NH_MLM_OFF + NH_MLM_DIM; // 1712
+static const int NH_MLI_OFF = NH_MLM_OFF + NH_MLM_DIM; // 1714
 static const int NH_KT = NETHACK_KT; // 8
 static const int NH_TOKT_F = NETHACK_TOKT_F; // 6
 static const int NH_TRAP_VOCAB = 24;
 static const int NH_TRAP_EMB = 8;
-static const int NH_TRAP_IN = 18;
+static const int NH_TRAP_IN = 30;
 static const int NH_TRAP_POOL = 32;
-static const int NH_TRAP_DIM = 2 * NH_TRAP_IN + 2 * NH_TRAP_POOL; // 100
-static const int NH_TRAP_OFF = NH_MLI_OFF + NH_MLI_DIM; // 1872
-static const int NH_CONCAT_RAW = NH_TRAP_OFF + NH_TRAP_DIM; // 1972
-static const int NH_CONCAT = ((NH_CONCAT_RAW + 15) / 16) * 16; // 1984 (16-aligned)
+static const int NH_TRAP_DIM = 2 * NH_TRAP_IN + 2 * NH_TRAP_POOL; // 124
+static const int NH_TRAP_OFF = NH_MLI_OFF + NH_MLI_DIM; // 1874
+static const int NH_CONCAT_RAW = NH_TRAP_OFF + NH_TRAP_DIM; // 1998
+static const int NH_CONCAT = ((NH_CONCAT_RAW + 15) / 16) * 16; // 2000 (16-aligned)
 
 // Compact obs offsets sourced from netlib.h
 static const int NH_OBS_SIZE = NETHACK_OBS_SIZE;
@@ -640,7 +641,8 @@ __global__ void nh_min_sgate_bwd_kernel(precision_t* __restrict__ drp,
     }
 }
 
-// Seen trap token stream (K_T=8): [trap_emb(8) | dx dy cheb rank | uf occ in_crop portal pit hole].
+// Seen trap token stream (K_T=8): [trap_emb(8) | dx dy cheb rank | uf occ in_crop portal pit hole
+// | dir8(8) | local_dx local_dy adj on_axis].
 __global__ void nh_tokt_build_kernel(precision_t* __restrict__ tok, float* __restrict__ tid_out,
     const precision_t* __restrict__ obs, const precision_t* __restrict__ trap_emb, int B) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -663,19 +665,36 @@ __global__ void nh_tokt_build_kernel(precision_t* __restrict__ tok, float* __res
     int dx = (int)to_float(e[1]); if (dx >= 128) dx -= 256;
     int dy = (int)to_float(e[2]); if (dy >= 128) dy -= 256;
     int fl = (int)to_float(e[3]);
-    int cheb = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+    int adx = abs(dx), ady = abs(dy);
+    int cheb = adx > ady ? adx : ady;
+    int dir8 = -1;
+    if (cheb > 0) {
+        // Exact 45 deg wedges matching NETHACK_DIR_DX/DY: 0=N 1=S 2=W 3=E 4=NW 5=NE 6=SW 7=SE.
+        if (ady * 1000 >= adx * 2414) dir8 = dy < 0 ? 0 : 1;
+        else if (adx * 1000 >= ady * 2414) dir8 = dx < 0 ? 2 : 3;
+        else if (dy < 0) dir8 = dx < 0 ? 4 : 5;
+        else dir8 = dx < 0 ? 6 : 7;
+    }
     float v = 0.0f;
-    switch (d) {
-    case 8:  v = fmaxf(fminf((float)dx * (1.0f / 40.0f), 1.0f), -1.0f); break;
-    case 9:  v = fmaxf(fminf((float)dy * (1.0f / 20.0f), 1.0f), -1.0f); break;
-    case 10: v = fminf((float)cheb, 15.0f) * (1.0f / 15.0f); break;
-    case 11: v = (float)k * (1.0f / 7.0f); break;
-    case 12: v = (fl & 1) ? 1.0f : 0.0f; break;
-    case 13: v = (fl & 2) ? 1.0f : 0.0f; break;
-    case 14: v = (fl & 4) ? 1.0f : 0.0f; break;
-    case 15: v = (fl & 8) ? 1.0f : 0.0f; break;
-    case 16: v = (ttyp == 11 || ttyp == 12) ? 1.0f : 0.0f; break;
-    case 17: v = (ttyp == 13 || ttyp == 14) ? 1.0f : 0.0f; break;
+    if (d >= 18 && d < 26) {
+        v = (dir8 == d - 18) ? 1.0f : 0.0f;
+    } else {
+        switch (d) {
+        case 8:  v = fmaxf(fminf((float)dx * (1.0f / 40.0f), 1.0f), -1.0f); break;
+        case 9:  v = fmaxf(fminf((float)dy * (1.0f / 20.0f), 1.0f), -1.0f); break;
+        case 10: v = fminf((float)cheb, 15.0f) * (1.0f / 15.0f); break;
+        case 11: v = (float)k * (1.0f / 7.0f); break;
+        case 12: v = (fl & 1) ? 1.0f : 0.0f; break;
+        case 13: v = (fl & 2) ? 1.0f : 0.0f; break;
+        case 14: v = (fl & 4) ? 1.0f : 0.0f; break;
+        case 15: v = (fl & 8) ? 1.0f : 0.0f; break;
+        case 16: v = (ttyp == 11 || ttyp == 12) ? 1.0f : 0.0f; break;
+        case 17: v = (ttyp == 13 || ttyp == 14) ? 1.0f : 0.0f; break;
+        case 26: v = fmaxf(fminf((float)dx * 0.25f, 1.0f), -1.0f); break;
+        case 27: v = fmaxf(fminf((float)dy * 0.25f, 1.0f), -1.0f); break;
+        case 28: v = (cheb == 1) ? 1.0f : 0.0f; break;
+        case 29: v = (cheb > 0 && (dx == 0 || dy == 0 || adx == ady)) ? 1.0f : 0.0f; break;
+        }
     }
     tok[t] = from_float(v);
 }
@@ -983,7 +1002,7 @@ __global__ void nh_blstats_kernel(
             if (k == 0) f = (nh_bl_read_i32(ex + 4*NH_EX_FLAGS) & 1) ? 1.0f : 0.0f;
             else if (k == 1) f = (nh_bl_read_i32(ex + 4*NH_EX_FLAGS) & 2) ? 1.0f : 0.0f;
             else f = fminf((float)nh_bl_read_i32(ex + 4*NH_EX_SPELLPROT) * 0.1f, 1.0f);
-        } else {
+        } else if (j == NH_F_CURSED_WORN) {
             int cursed_worn = 0;
             const precision_t* stp = obs + (int64_t)b * NH_OBS_SIZE + NH_INVST_OFF;
             for (int s = 0; s < NH_INV; s++) {
@@ -993,6 +1012,11 @@ __global__ void nh_blstats_kernel(
                 if ((flg & 3) && buc == 1) { cursed_worn = 1; break; }
             }
             f = (float)cursed_worn;
+        } else {
+            int pray_dt = (nh_bl_read_i32(ex + 4*NH_EX_FLAGS) >> 8) & 1023;
+            f = (j == NH_F_PRAY)
+                ? fminf((float)pray_dt * (1.0f / 600.0f), 1.0f)
+                : (pray_dt >= 300 ? 1.0f : 0.0f);
         }
         float hi = (j == NH_F_WTRAW) ? 2.0f : 1.0f;
         dst[j] = from_float(fminf(fmaxf(f, -1.0f), hi));

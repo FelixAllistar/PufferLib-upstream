@@ -498,6 +498,139 @@ static void test_reward_hacks_and_bugs(void) {
         }
     }
     printf(" (total=%d)\n", n_crp_oth);
+
+    /* 11. V9 Mines continuous progress (M1..Minetown..Mines' End) + anti-repeat + underleveled deferral */
+    make_env(env, 711);
+    if (apply_spec(env, "xl 10\nlevel mines:1 at up\n") == 0) {
+        env->paid.floors[NH_DNUM_MINES] = 0;
+        env->paid.special = 0;
+        memset(env->rew_comp, 0, sizeof(env->rew_comp));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        float r_m1 = env->rew_comp[4] + env->rew_comp[5];
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        float r_m1_rep = (env->rew_comp[4] + env->rew_comp[5]) - r_m1;
+        printf("  [TEST 11a: V9 Mines M1 Progress] dn=%ld dl=%ld r_m1=%.3f r_repeat=%.3f --> %s\n",
+               env->blstats[NLE_BL_DNUM], env->blstats[NLE_BL_DLEVEL], r_m1, r_m1_rep,
+               (r_m1 > 0.5f && r_m1_rep == 0.0f) ? "OK" : "BUG");
+        assert(r_m1 > 0.5f && r_m1_rep == 0.0f);
+    }
+    free_env(env);
+
+    make_env(env, 712);
+    if (apply_spec(env, "xl 10\nlevel minetn at up\n") == 0) {
+        env->special_coef = 0.0f; /* Astra fix: must still pay descent_coef when special_coef=0 */
+        env->paid.floors[NH_DNUM_MINES] = 0;
+        env->paid.special = 0;
+        memset(env->rew_comp, 0, sizeof(env->rew_comp));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        float r_fl = env->rew_comp[4] + env->rew_comp[5];
+        float r_sp = env->rew_comp[8];
+        printf("  [TEST 11b: V9 Minetown Progress (sp_coef=0)] dn=%ld dl=%ld sp=0x%x r_fl=%.3f r_sp=%.3f --> %s\n",
+               env->blstats[NLE_BL_DNUM], env->blstats[NLE_BL_DLEVEL], env->special_seen, r_fl, r_sp,
+               (r_fl > 0.5f && r_sp > 0.5f) ? "OK" : "BUG");
+        assert(r_fl > 0.5f && r_sp > 0.5f);
+    }
+    free_env(env);
+
+    make_env(env, 713);
+    if (apply_spec(env, "xl 10\nlevel minend at up\n") == 0) {
+        env->paid.floors[NH_DNUM_MINES] = 0;
+        env->paid.special = 0;
+        memset(env->rew_comp, 0, sizeof(env->rew_comp));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        float r_fl = env->rew_comp[4] + env->rew_comp[5];
+        float r_sp = env->rew_comp[8];
+        printf("  [TEST 11c: V9 Mines' End Progress] dn=%ld dl=%ld r_fl=%.3f r_sp=%.3f --> %s\n",
+               env->blstats[NLE_BL_DNUM], env->blstats[NLE_BL_DLEVEL], r_fl, r_sp,
+               (r_fl > 0.5f && r_sp > 0.5f) ? "OK" : "BUG");
+        assert(r_fl > 0.5f && r_sp > 0.5f);
+    }
+    free_env(env);
+
+    /* 12. V9 Sokoban entry (soko4, dl=4) & top prize (soko1, dl=1) + Quest descent */
+    make_env(env, 714);
+    if (apply_spec(env, "xl 8\nlevel soko4 at up\n") == 0) {
+        env->paid.floors[NH_DNUM_SOKOBAN] = 0;
+        memset(env->rew_comp, 0, sizeof(env->rew_comp));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        float r_s4 = env->rew_comp[12];
+        printf("  [TEST 12a: V9 Sokoban Entry soko4] dn=%ld dl=%ld r_entry=%.3f --> %s\n",
+               env->blstats[NLE_BL_DNUM], env->blstats[NLE_BL_DLEVEL], r_s4,
+               r_s4 > 0.4f ? "OK" : "BUG");
+        assert(r_s4 > 0.4f);
+    }
+    free_env(env);
+
+    make_env(env, 715);
+    if (apply_spec(env, "xl 8\nlevel soko1 at up\n") == 0) {
+        env->paid.floors[NH_DNUM_SOKOBAN] = 0;
+        memset(env->rew_comp, 0, sizeof(env->rew_comp));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        float r_s1 = env->rew_comp[12];
+        printf("  [TEST 12b: V9 Sokoban Top soko1] dn=%ld dl=%ld r_top=%.3f --> %s\n",
+               env->blstats[NLE_BL_DNUM], env->blstats[NLE_BL_DLEVEL], r_s1,
+               r_s1 > 0.7f ? "OK" : "BUG");
+        assert(r_s1 > 0.7f);
+    }
+    free_env(env);
+
+    make_env(env, 716);
+    if (apply_spec(env, "xl 15\nquest got_quest 1\nlevel quest:1 at up\n") == 0) {
+        env->paid.floors[NH_DNUM_QUEST] = 0;
+        memset(env->rew_comp, 0, sizeof(env->rew_comp));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        float r_q1 = env->rew_comp[4] + env->rew_comp[5];
+        printf("  [TEST 12c: V9 Quest Q1 Descent] dn=%ld dl=%ld r_q1=%.3f --> %s\n",
+               env->blstats[NLE_BL_DNUM], env->blstats[NLE_BL_DLEVEL], r_q1,
+               r_q1 > 0.7f ? "OK" : "BUG");
+        assert(r_q1 > 0.7f);
+    }
+    free_env(env);
+
+    /* 13. V9 TAKEOFF armor layering mask (suit under cloak, shirt under suit/cloak) */
+    make_env(env, 717);
+    if (apply_spec(env, "xl 10\nitem worn uncursed Hawaiian shirt\nitem worn uncursed leather armor\nitem worn uncursed cloak of protection\nlevel doom:2 at up\n") == 0) {
+        const unsigned char* m = env->agents[0].action_mask;
+        int th = NETHACK_VERBS[NETHACK_ACT_TAKEOFF].head;
+        const unsigned char* tslots = m + NETHACK_NUM_ACTIONS + th * NETHACK_INV_SLOTS;
+        int suit_leg = -1, cloak_leg = -1, shirt_leg = -1;
+        for (int i = 0; i < NETHACK_INV_SLOTS && env->inv_letters[i]; i++) {
+            int gn = env->inv_glyphs[i] - NH_GLYPH_OBJ_OFF;
+            int cat = (gn >= 0 && gn < NH_NUM_OBJECTS) ? nh_obj_armcat[gn] : -1;
+            if (cat == 0) suit_leg = tslots[i];
+            else if (cat == 5) cloak_leg = tslots[i];
+            else if (cat == 6) shirt_leg = tslots[i];
+        }
+        printf("  [TEST 13: V9 TAKEOFF Layering Mask] cloak=%d suit=%d shirt=%d --> %s\n",
+               cloak_leg, suit_leg, shirt_leg,
+               (cloak_leg == 1 && suit_leg == 0 && shirt_leg == 0) ? "OK (suit/shirt blocked under cloak!)" : "BUG");
+        assert(cloak_leg == 1 && suit_leg == 0 && shirt_leg == 0);
+    }
+    free_env(env);
+
+    /* 14. V9 Public turns_since_pray packed in EXTRA_FLAGS[17:8] */
+    make_env(env, 718);
+    if (apply_spec(env, "xl 5\nlevel doom:2 at up\n") == 0) {
+        const unsigned char* obs = (const unsigned char*)env->agents[0].observations;
+        int fl0 = read_i32_le(obs + NETHACK_OFF_EXTRA + NETHACK_EXTRA_FLAGS * 4);
+        int dt0 = (fl0 >> 8) & 1023;
+        memset(env->agents[0].actions, 0, NUM_ATNS * sizeof(float));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_PRAY;
+        puf_step(env);
+        int fl1 = read_i32_le(obs + NETHACK_OFF_EXTRA + NETHACK_EXTRA_FLAGS * 4);
+        int dt1 = (fl1 >> 8) & 1023;
+        printf("  [TEST 14: V9 Public turns_since_pray] before=%d after_pray=%d --> %s\n",
+               dt0, dt1, (dt0 >= 300 && dt1 == 0) ? "OK" : "BUG");
+        assert(dt0 >= 300 && dt1 == 0);
+    }
+    free_env(env);
     free(env);
 }
 

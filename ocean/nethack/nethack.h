@@ -168,6 +168,7 @@ struct Env {
     long prev_gold;
     long start_gold;
     long prev_time;
+    long last_pray_turn; // public player history: game turn of last executed #pray (-1000 = never)
     int prev_depth;
     unsigned prev_floor; // dnum << 8 | dlevel at last reward; guards path attribution
     int disc0; // discoveries count at reset (episode delta = types learned)
@@ -390,7 +391,23 @@ static int nethack_slot_usable(const Nethack* env, const Verb* verb, int i) {
         && env->inv_state[i * NLE_INV_STATE_FIELDS + 0] == 1)
         return 0;
     int worn = env->inv_state[i * NLE_INV_STATE_FIELDS + 5] & 1;
-    if (verb->wornreq == WORN_ONLY) return worn;
+    if (verb->wornreq == WORN_ONLY) {
+        if (!worn) return 0;
+        // TAKEOFF: mirror engine layering (can't remove suit under cloak, or shirt under suit/cloak)
+        if (verb == &NETHACK_VERBS[NETHACK_ACT_TAKEOFF]) {
+            int gn = env->inv_glyphs[i] - NH_GLYPH_OBJ_OFF;
+            int cat = (gn >= 0 && gn < NH_NUM_OBJECTS) ? nh_obj_armcat[gn] : -1;
+            if (cat == 0 || cat == 6) {
+                for (int j = 0; j < NETHACK_INV_SLOTS && env->inv_letters[j]; j++) {
+                    if (!(env->inv_state[j * NLE_INV_STATE_FIELDS + 5] & 1)) continue;
+                    int gj = env->inv_glyphs[j] - NH_GLYPH_OBJ_OFF;
+                    int cj = (gj >= 0 && gj < NH_NUM_OBJECTS) ? nh_obj_armcat[gj] : -1;
+                    if (cj == 5 || (cat == 6 && cj == 0)) return 0;
+                }
+            }
+        }
+        return 1;
+    }
     if (verb->wornreq == UNWORN_ONLY) {
         if (worn) return 0;
         // WEAR: mirror the engine's layering rules and known-cursed same-slot
@@ -780,9 +797,12 @@ static void nethack_pack_obs(Nethack* env) {
     extra[NETHACK_EXTRA_UTRAP] = ut_act ? (1 + ut_typ) : 0;
     extra[NETHACK_EXTRA_INVN] = inv_n;
     extra[NETHACK_EXTRA_SPELLPROT] = nle_spellprot(env->ctx);
+    long pray_dt = env->blstats[NLE_BL_TIME] - env->last_pray_turn;
+    int pray_clamped = pray_dt < 0 ? 0 : (pray_dt > 1023 ? 1023 : (int)pray_dt);
     extra[NETHACK_EXTRA_FLAGS] = ((env->internal[6] & 4) ? 1 : 0)
         | (env->prev_zero_turn ? 2 : 0)
-        | (wt > 600 ? 4 : 0);
+        | (wt > 600 ? 4 : 0)
+        | (pray_clamped << 8);
 
     long price = nle_shop_price(env->ctx);
     long gold = env->blstats[NLE_BL_GOLD];
@@ -1264,6 +1284,7 @@ static void nethack_start_game(Nethack* env) {
     env->prev_gold = 0; // clamped net gold
     env->prev_depth = (int)env->blstats[NLE_BL_DEPTH];
     env->prev_time = env->blstats[NLE_BL_TIME];
+    env->last_pray_turn = -1000;
     env->prev_action = -1;
     short scratch[2 * NETHACK_PATH_MAX]; // discard boot-walk residue
     nle_path_drain(env->ctx, scratch, NETHACK_PATH_MAX);
@@ -1390,20 +1411,39 @@ static float nethack_reward(Nethack* env) {
         if (!(paid & fb) && (ready || dn == NH_DNUM_SOKOBAN)) {
             env->paid.floors[dn] |= fb;
             if (dn == NH_DNUM_SOKOBAN) {
-                float d = (4 - dl) * env->special_coef;
-                r += d;
+                // Sokoban enters at dl=4 (S1) and ascends to dl=1 (S4):
+                // S1 pays floor + 0.5*descent; S2..S4 pay floor + descent.
+                float df = env->floor_coef;
+                float dd = (dl < 4 ? 1.0f : 0.5f) * env->descent_coef;
+                r += df + dd;
 #ifdef NH_AUDIT_HOOKS
-                env->rew_comp[12] += d;
+                env->rew_comp[12] += df + dd;
 #endif
             } else if (dn == NH_DNUM_MINES) {
-                float d = (dl == 2 || dl == 5 ? 1 : (sp & 64) || dl >= 6 ? 2 : 0) * env->special_coef;
-                r += d;
+                // Continuous monotonic progress throughout Gnomish Mines (ready-gated, one-shot).
+                float df = env->floor_coef;
+                float dd = (fb > paid ? 0.75f : 0.0f) * env->descent_coef;
+                r += df + dd;
 #ifdef NH_AUDIT_HOOKS
-                env->rew_comp[8] += d;
+                env->rew_comp[5] += df;
+                env->rew_comp[4] += dd;
 #endif
+                // Mines' End tier (dl >= 6): one-shot milestone via paid.special bit 7.
+                if (dl >= 6 && !(env->paid.special & 128)) {
+                    env->paid.special |= 128;
+                    float ds = env->descent_coef + env->special_coef;
+                    r += ds;
+#ifdef NH_AUDIT_HOOKS
+                    env->rew_comp[8] += ds;
+#endif
+                }
             } else if (depth != 1) {
                 float df = env->floor_coef;
-                float dd = ((dn == NH_DNUM_MAIN && fb > paid) || dn == 7) ? env->descent_coef : 0;
+                int deeper = ((dn == NH_DNUM_MAIN || dn == NH_DNUM_GEHENNOM
+                               || dn == NH_DNUM_QUEST) && fb > paid)
+                             || dn == NH_DNUM_LUDIOS || dn == NH_DNUM_VLAD
+                             || dn == NH_DNUM_PLANES;
+                float dd = deeper ? env->descent_coef : 0.0f;
                 r += df + dd;
 #ifdef NH_AUDIT_HOOKS
                 env->rew_comp[5] += df;
@@ -1413,13 +1453,18 @@ static float nethack_reward(Nethack* env) {
         }
     }
 
-    float ds_fill = 0.15f * env->ctx->soko_fills;
+    float ds_fill = 0.25f * env->ctx->soko_fills;
     r += ds_fill;
 #ifdef NH_AUDIT_HOOKS
     env->rew_comp[12] += ds_fill;
 #endif
-    if (env->paid.solved != 15 && (env->paid.solved |= env->ctx->soko_solved) == 15) {
-        float ds_sol = 4 * env->special_coef;
+    int new_sol = env->ctx->soko_solved & ~env->paid.solved;
+    if (new_sol) {
+        env->paid.solved |= new_sol;
+        float ds_sol = 0.75f * env->descent_coef * (float)__builtin_popcount((unsigned)new_sol);
+        if (env->paid.solved == 15) {
+            ds_sol += 2.0f * env->descent_coef;
+        }
         r += ds_sol;
 #ifdef NH_AUDIT_HOOKS
         env->rew_comp[12] += ds_sol;
@@ -1500,16 +1545,16 @@ static float nethack_reward(Nethack* env) {
     if (!env->obs.done) {
         env->special_seen |= sp;
         if (ready) {
-            int fresh_sp = sp & ~env->paid.special & ~(4 | 8 | 64);
-            if (fresh_sp) {
+            // Major landmarks: Medusa(1), Castle(2), Valley(16), Gehennom(32), Minetown(64)
+            int fresh_sp = sp & ~env->paid.special & ~(4 | 8);
+            float sp_unit = env->descent_coef + env->special_coef;
+            if (fresh_sp && sp_unit > 0.0f) {
                 env->paid.special |= (uint8_t)fresh_sp;
-                if (env->special_coef > 0.0f) {
-                    float d = env->special_coef * (float)__builtin_popcount((unsigned)fresh_sp);
-                    r += d;
+                float d = sp_unit * (float)__builtin_popcount((unsigned)fresh_sp);
+                r += d;
 #ifdef NH_AUDIT_HOOKS
-                    env->rew_comp[8] += d;
+                env->rew_comp[8] += d;
 #endif
-                }
             }
             // Craftax-style monotonic gear-slot coverage milestones (armor slots + ring/amulet)
             uint16_t now_gear = nethack_worn_gear_bits(env);
@@ -1707,6 +1752,7 @@ static void nethack_do_reset(Nethack* env) {
             env->enh_ready = chosen->enh_ready;
             env->cant_hold = chosen->cant_hold;
             env->cant_hold_t = chosen->cant_hold_t;
+            env->last_pray_turn = chosen->last_pray_turn;
             env->zt_n = chosen->zt_n;
             if (chosen->zt_n > 0) {
                 memcpy(env->zt_verb, chosen->zt_verb, (size_t)chosen->zt_n * sizeof(int));
@@ -1978,6 +2024,9 @@ void puf_step(Nethack* env) {
 #endif
     nethack_handle_prompts(env);
     if (!env->obs.done) nle_obs_refresh(env->ctx, &env->obs);
+    if (verb == NETHACK_ACT_PRAY && env->blstats[NLE_BL_TIME] > time_before) {
+        env->last_pray_turn = env->blstats[NLE_BL_TIME];
+    }
     // zero-time memory: no clock, no move = refused, whatever the message said
     if (!env->obs.done && env->blstats[NLE_BL_TIME] == time_before && env->blstats[NLE_BL_X] == hx0
         && env->blstats[NLE_BL_Y] == hy0 && env->blstats[NLE_BL_DEPTH] == hd0) {

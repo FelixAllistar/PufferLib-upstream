@@ -81,6 +81,7 @@ struct NhSnap {
     int enh_ready;
     int cant_hold;
     long cant_hold_t;
+    long last_pray_turn;
     int zt_n;
     int zt_verb[32], zt_slot[32], zt_dir[32], zt_cnt[32];
     long zt_x, zt_y, zt_d, zt_t;
@@ -367,6 +368,7 @@ static NhSnap* nh_capture(Nethack* env) {
     snap->enh_ready = env->enh_ready;
     snap->cant_hold = env->cant_hold;
     snap->cant_hold_t = env->cant_hold_t;
+    snap->last_pray_turn = env->last_pray_turn;
     snap->zt_n = env->zt_n;
     if (env->zt_n > 0) {
         int zn = env->zt_n < 32 ? env->zt_n : 32;
