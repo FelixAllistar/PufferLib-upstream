@@ -112,6 +112,7 @@ typedef struct {
     uint16_t gear0_bits;  // starting worn gear bits (for episode delta logging)
     uint16_t intr_bits;   // one-shot permanent nle_intrinsics() bits (0..7)
     uint16_t intr0_bits;  // starting intrinsics bits (for episode delta logging)
+    uint8_t special;      // one-shot paid ph_special_level() bits (never burned when !ready)
     uint8_t surv_saves;   // capped verified emergency saves (<= 3 per episode)
     long last_save_t;     // turn of last emergency save (150-turn cooldown)
 } NhPaid;
@@ -416,12 +417,16 @@ static int nethack_slot_usable(const Nethack* env, const Verb* verb, int i) {
 // visible HOSTILE target (monster/detected/warning glyph) on the ray within
 // 8 tiles. A peaceful in the line blocks the shot: ranged attacks have no
 // "really attack?" prompt, so aiming at (or through) a watchman starts a war
-static int nethack_ray_target(Nethack* env, int dx, int dy) {
+static int nethack_ray_target(Nethack* env, int dx, int dy, int allow_dbridge) {
     long hx = env->blstats[NLE_BL_X], hy = env->blstats[NLE_BL_Y];
     for (int k = 1; k <= 8; k++) {
         long x = hx + dx * k, y = hy + dy * k;
         if (x < 0 || x >= NH_COLS || y < 0 || y >= NH_ROWS) return 0;
         int gl = env->glyphs[y * NH_COLS + x];
+        if (allow_dbridge && gl >= NETHACK_GLYPH_CMAP_OFF + 35 && gl <= NETHACK_GLYPH_CMAP_OFF + 38)
+            return 1; // Castle/Ludios drawbridge targetable by ZAP even with monsters nearby
+        if (gl >= NETHACK_WALL_GLYPH_LO && gl <= NETHACK_WALL_GLYPH_HI)
+            return 0; // solid wall blocks ray
         if ((gl >= 0 && gl < NETHACK_NUMMONS)
             || (gl >= NETHACK_GLYPH_DET_OFF && gl < NETHACK_GLYPH_BODY_OFF)
             || (gl >= 5589 && gl < 5595))
@@ -454,7 +459,17 @@ static void nethack_compute_mask(Nethack* env) {
         mask[NETHACK_ACT_DOWN] = 0;
     if (terrain != NETHACK_GLYPH_UPSTAIR && terrain != NETHACK_GLYPH_UPLADDER)
         mask[NETHACK_ACT_UP] = 0;
-    if (env->blstats[NLE_BL_DEPTH] <= 1) mask[NETHACK_ACT_UP] = 0; // declined exit
+    // Allow ascending D1 up-stairs once carrying the Amulet of Yendor (otyp 188 -> Plane of Earth).
+    if (env->blstats[NLE_BL_DEPTH] <= 1 && mask[NETHACK_ACT_UP]) {
+        int has_amulet = 0;
+        for (int i = 0; i < NETHACK_INV_SLOTS && env->inv_letters[i]; i++) {
+            if (env->inv_glyphs[i] == NETHACK_GLYPH_OBJ_LO + 188) {
+                has_amulet = 1;
+                break;
+            }
+        }
+        if (!has_amulet) mask[NETHACK_ACT_UP] = 0; // declined early exit
+    }
     if (!on_object && !on_corpse) mask[NETHACK_ACT_PICKUP] = 0;
     if (terrain != NETHACK_GLYPH_ALTAR) mask[NETHACK_ACT_ALTAR_ID] = 0;
     // presence is public (the container renders); locked/empty is learnable
@@ -625,8 +640,11 @@ static void nethack_compute_mask(Nethack* env) {
             rdirs[d] = 0;
             continue;
         }
-        if (g >= 0 && g < 381 && !nle_peaceful_at(env->ctx, (int)col + 1, (int)row))
+        if (g >= 0 && g < 381 && !nle_peaceful_at(env->ctx, (int)col + 1, (int)row)) {
             rdirs[d] = 0;
+            continue;
+        }
+        if (d >= 4 && (on_door || (g >= 2371 && g <= 2373))) rdirs[d] = 0;
     }
     int open_runs = 0;
     for (int d = 0; d < NETHACK_NUM_DIRS; d++) open_runs |= rdirs[d];
@@ -636,8 +654,9 @@ static void nethack_compute_mask(Nethack* env) {
     for (int v = 0; v < 2; v++) {
         unsigned char* vdirs = dirs + nethack_dir_head(ray_verbs[v]) * NETHACK_NUM_DIRS;
         int any = 0;
+        int allow_db = (ray_verbs[v] == NETHACK_ACT_ZAP);
         for (int d = 0; d < NETHACK_NUM_DIRS; d++) {
-            vdirs[d] = nethack_ray_target(env, NETHACK_DIR_DX[d], NETHACK_DIR_DY[d]);
+            vdirs[d] = nethack_ray_target(env, NETHACK_DIR_DX[d], NETHACK_DIR_DY[d], allow_db);
             any |= vdirs[d];
         }
         if (!any) memset(vdirs, 1, NETHACK_NUM_DIRS);
@@ -1274,6 +1293,7 @@ static void nethack_start_game(Nethack* env) {
     env->paid.surv_saves = 0;
     env->paid.last_save_t = -1000;
     env->special_seen = ph_special_level((ph_game*)env->ctx);
+    env->paid.special = (uint8_t)env->special_seen;
 }
 
 void puf_reset(Nethack* env) {
@@ -1381,9 +1401,9 @@ static float nethack_reward(Nethack* env) {
 #ifdef NH_AUDIT_HOOKS
                 env->rew_comp[8] += d;
 #endif
-            } else if (depth > 1) {
+            } else if (depth != 1) {
                 float df = env->floor_coef;
-                float dd = (dn == NH_DNUM_MAIN && fb > paid ? env->descent_coef : 0);
+                float dd = ((dn == NH_DNUM_MAIN && fb > paid) || dn == 7) ? env->descent_coef : 0;
                 r += df + dd;
 #ifdef NH_AUDIT_HOOKS
                 env->rew_comp[5] += df;
@@ -1466,8 +1486,9 @@ static float nethack_reward(Nethack* env) {
     long ac = env->blstats[NLE_BL_AC];
     env->stats.last_ac = (int)ac;
     if ((int)ac < env->stats.min_ac) {
-        if (env->ac_coef > 0.0f && (int)ac >= -20) {
-            int delta = env->stats.min_ac - (int)ac;
+        if (env->ac_coef > 0.0f && env->stats.min_ac > -20) {
+            int eff_ac = (int)ac < -20 ? -20 : (int)ac;
+            int delta = env->stats.min_ac - eff_ac;
             float d = env->ac_coef * (float)delta;
             r += d;
 #ifdef NH_AUDIT_HOOKS
@@ -1477,53 +1498,58 @@ static float nethack_reward(Nethack* env) {
         env->stats.min_ac = (int)ac;
     }
     if (!env->obs.done) {
-        int fresh_sp = ready ? sp & ~env->special_seen & ~(4 | 8 | 64) : 0;
         env->special_seen |= sp;
-        if (fresh_sp && env->special_coef > 0.0f) {
-            float d = env->special_coef * (float)__builtin_popcount((unsigned)fresh_sp);
-            r += d;
+        if (ready) {
+            int fresh_sp = sp & ~env->paid.special & ~(4 | 8 | 64);
+            if (fresh_sp) {
+                env->paid.special |= (uint8_t)fresh_sp;
+                if (env->special_coef > 0.0f) {
+                    float d = env->special_coef * (float)__builtin_popcount((unsigned)fresh_sp);
+                    r += d;
 #ifdef NH_AUDIT_HOOKS
-            env->rew_comp[8] += d;
+                    env->rew_comp[8] += d;
 #endif
-        }
-        // Craftax-style monotonic gear-slot coverage milestones (armor slots + ring/amulet)
-        uint16_t now_gear = nethack_worn_gear_bits(env);
-        uint16_t new_gear = (uint16_t)(now_gear & ~env->paid.gear_bits);
-        if (new_gear) {
-            env->paid.gear_bits |= new_gear;
-            if (ready && env->gear_coef > 0.0f) {
-                float d = env->gear_coef * (float)__builtin_popcount((unsigned)new_gear);
-                r += d;
-#ifdef NH_AUDIT_HOOKS
-                env->rew_comp[9] += d;
-#endif
+                }
             }
-        }
-        // Craftax-style monotonic item discovery milestones (capped at +25/ep)
-        if (env->disc_coef > 0.0f && ready) {
-            int dnow = nle_discoveries(env->ctx);
-            int dcap = env->disc0 + 25;
-            if (dnow > dcap) dnow = dcap;
-            if (dnow > env->paid.disc) {
-                float d = env->disc_coef * (float)(dnow - env->paid.disc);
-                r += d;
+            // Craftax-style monotonic gear-slot coverage milestones (armor slots + ring/amulet)
+            uint16_t now_gear = nethack_worn_gear_bits(env);
+            uint16_t new_gear = (uint16_t)(now_gear & ~env->paid.gear_bits);
+            if (new_gear) {
+                env->paid.gear_bits |= new_gear;
+                if (env->gear_coef > 0.0f) {
+                    float d = env->gear_coef * (float)__builtin_popcount((unsigned)new_gear);
+                    r += d;
 #ifdef NH_AUDIT_HOOKS
-                env->rew_comp[10] += d;
+                    env->rew_comp[9] += d;
 #endif
-                env->paid.disc = dnow;
+                }
             }
-        }
-        // Craftax-style permanent survival intrinsics + capped emergency heal/pray saves
-        uint16_t now_intr = (uint16_t)(nle_intrinsics(env->ctx) & 0xFF);
-        uint16_t new_intr = (uint16_t)(now_intr & ~env->paid.intr_bits);
-        if (new_intr) {
-            env->paid.intr_bits |= new_intr;
-            if (ready && env->surv_coef > 0.0f) {
-                float d = env->surv_coef * (float)__builtin_popcount((unsigned)new_intr);
-                r += d;
+            // Craftax-style monotonic item discovery milestones (capped at +25/ep)
+            if (env->disc_coef > 0.0f) {
+                int dnow = nle_discoveries(env->ctx);
+                int dcap = env->disc0 + 25;
+                if (dnow > dcap) dnow = dcap;
+                if (dnow > env->paid.disc) {
+                    float d = env->disc_coef * (float)(dnow - env->paid.disc);
+                    r += d;
 #ifdef NH_AUDIT_HOOKS
-                env->rew_comp[11] += d;
+                    env->rew_comp[10] += d;
 #endif
+                    env->paid.disc = dnow;
+                }
+            }
+            // Craftax-style permanent survival intrinsics (only mark paid when ready)
+            uint16_t now_intr = (uint16_t)(nle_intrinsics(env->ctx) & 0xFF);
+            uint16_t new_intr = (uint16_t)(now_intr & ~env->paid.intr_bits);
+            if (new_intr) {
+                env->paid.intr_bits |= new_intr;
+                if (env->surv_coef > 0.0f) {
+                    float d = env->surv_coef * (float)__builtin_popcount((unsigned)new_intr);
+                    r += d;
+#ifdef NH_AUDIT_HOOKS
+                    env->rew_comp[11] += d;
+#endif
+                }
             }
         }
         if (env->surv_coef > 0.0f && ready && env->stats.max_depth >= 3
