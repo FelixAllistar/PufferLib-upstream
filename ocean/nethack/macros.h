@@ -65,7 +65,22 @@ static void nethack_drain_prompts(Nethack* env) {
         // skill-advance notice can flash by mid-drain; flag the pending auto-claim
         if (nethack_msg_contains(env, "more confident in your")) env->enh_ready = 1;
         int yn = env->misc[NETHACK_MISC_YN];
-        if (!yn && !env->misc[NETHACK_MISC_GETLIN] && !env->misc[NETHACK_MISC_XWAIT]) break;
+        int gp = nle_in_getpos(env->ctx);
+        if (!yn && !env->misc[NETHACK_MISC_GETLIN]
+            && !env->misc[NETHACK_MISC_XWAIT] && !gp) {
+            break;
+        }
+        if (gp == 1) {
+            nethack_send_key(env, '@');
+            if (!env->obs.done && nle_in_getpos(env->ctx) == 1) {
+                nethack_send_key(env, '.');
+            }
+            continue;
+        }
+        if (gp == 2) {
+            nethack_send_key(env, 27);
+            continue;
+        }
         // alternate return/ESC: getpos-class pickers eat '\r' silently and
         // only ESC exits them (the t-frozen wedge class)
         env->obs.action = yn ? 27 : (i & 1 ? 27 : '\r');
@@ -86,17 +101,32 @@ static int nethack_handle_prompts(Nethack* env) {
     // ring PUTON asks "Which ring-finger, Right or Left?" ('y' is invalid and
     // aborts): the action's own prompt — answer 'r', no penalty
     int ringq = env->misc[NETHACK_MISC_YN] && nethack_msg_contains(env, "ight or Left");
-    int illegal = !praying && !ringq && (env->misc[NETHACK_MISC_YN] || env->misc[NETHACK_MISC_GETLIN]
+    int gp0 = nle_in_getpos(env->ctx);
+    int illegal = !praying && !ringq && !gp0 && (env->misc[NETHACK_MISC_YN] || env->misc[NETHACK_MISC_GETLIN]
                || nethack_msg_is_prompt(env));
-    if (!illegal && !praying && !ringq) {
+    if (!illegal && !praying && !ringq && !gp0) {
         if (env->misc[NETHACK_MISC_XWAIT]) nethack_drain_prompts(env);
         return 0;
     }
     for (int i = 0; i < NETHACK_AUTODISMISS_MAX && !env->obs.done; i++) {
         if (nethack_msg_contains(env, "more confident in your")) env->enh_ready = 1;
         int yn = env->misc[NETHACK_MISC_YN];
+        int gp = nle_in_getpos(env->ctx);
         if (!yn && !env->misc[NETHACK_MISC_GETLIN] && !env->misc[NETHACK_MISC_XWAIT]
-            && !nethack_msg_is_prompt(env)) break;
+            && !gp && !nethack_msg_is_prompt(env)) {
+            break;
+        }
+        if (gp == 1) {
+            nethack_send_key(env, '@');
+            if (!env->obs.done && nle_in_getpos(env->ctx) == 1) {
+                nethack_send_key(env, '.');
+            }
+            continue;
+        }
+        if (gp == 2) {
+            nethack_send_key(env, 27);
+            continue;
+        }
         int ring = yn && nethack_msg_contains(env, "ight or Left");
         // commit 'y' ONLY to rendered y/n choices ("[yn"): getobj also polls
         // through yn_function but wants a LETTER — auto-'y' loops forever

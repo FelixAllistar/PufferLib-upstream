@@ -30,6 +30,7 @@ extern nle_ctx_t* nle_start(nle_obs*, FILE*, nle_settings*);
 extern nle_ctx_t* nle_step(nle_ctx_t*, nle_obs*);
 extern nle_ctx_t* nle_obs_refresh(nle_ctx_t*, nle_obs*);
 extern signed char nle_at_command(void);
+extern int nle_in_getpos(nle_ctx_t*);
 extern int nle_path_drain(nle_ctx_t*, short*, int);
 extern long nle_shop_price(nle_ctx_t*);
 extern int nle_terrain_underfoot(nle_ctx_t*);
