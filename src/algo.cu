@@ -833,14 +833,42 @@ __global__ void add_head_grad(precision_t* grad_h, const float* g, const float* 
     grad_h[i] = from_float(to_float(grad_h[i]) + g[i / H] * w[i % H]);
 }
 
+__global__ void add_predictor_grad(precision_t* dh, const float* dx, int H, int D,
+        long n, float coef, float* norms) {
+    __shared__ float smem[2 * BLOCK_SIZE];
+    int tid = threadIdx.x;
+    float a = 0.0f, b = 0.0f;
+    for (long i = blockIdx.x * blockDim.x + tid; i < n; i += gridDim.x * blockDim.x) {
+        float pred = dx[(i / H) * D + i % H];
+        float ppo = to_float(dh[i]);
+        a += pred * pred;
+        b += ppo * ppo;
+        dh[i] = from_float(ppo + coef * pred);
+    }
+    smem[tid] = a;
+    smem[BLOCK_SIZE + tid] = b;
+    float sums[2];
+    block_reduce_sum(smem, sums, tid, BLOCK_SIZE, 2);
+    if (!tid) {
+        atomicAdd(norms, sums[0]);
+        atomicAdd(norms + 1, sums[1]);
+    }
+}
+
 void arch_backward(Arch* p, Weights& w,
         Activations& activations, Float grad_logits,
         Float grad_logstd, Float grad_value, cudaStream_t stream,
-        const float* head_grad = NULL, const float* head_w = NULL) {
+        const float* head_grad = NULL, const float* head_w = NULL,
+        const float* dx = NULL, int stride = 0, float coef = 0.0f, float* norms = NULL) {
     int B = grad_logits.shape[0], TT = grad_logits.shape[1];
     Prec grad_h = p->decoder.backward(w.decoder,
         activations.decoder, *puf_squeeze(&grad_logits, 0),
         grad_logstd, *puf_squeeze(&grad_value, 0), stream);
+    if (norms && dx) {
+        int H = grad_h.shape[1];
+        add_predictor_grad<<<256, BLOCK_SIZE, 0, stream>>>(
+            grad_h.data, dx, H, stride, (long)grad_h.shape[0] * H, coef, norms);
+    }
     if (head_grad) {
         long n = (long)grad_h.shape[0] * grad_h.shape[1];
         add_head_grad<<<(unsigned)((n + BLOCK_SIZE - 1) / BLOCK_SIZE), BLOCK_SIZE, 0, stream>>>(

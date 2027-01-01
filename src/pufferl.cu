@@ -342,6 +342,8 @@ typedef struct {
     int rnd, rnd_arch;
     float rnd_scale, rnd_lr, rnd_gamma, rnd_keep, rnd_grad_clip, rnd_reward_clip;
     int rnd_hidden, rnd_features, rnd_normalize, rnd_rows, rnd_episodic;
+    float byol_coef, byol_lr, byol_ema_tau;
+    int byol_hidden;
 } Hypers;
 
 // Rank / device context for one process in a multi-GPU train job.
@@ -579,6 +581,7 @@ typedef struct PuffeRL {
     int* h_perm;       // pinned host buffer for per-epoch agent permutation
     int* d_perm;       // device buffer [total_agents]: dest row -> source agent row
     struct Rnd* rnd;   // train.rnd; NULL when off
+    struct ByolRepr* byol; // train.byol_coef > 0 (pure BYOL repr, zero curiosity)
     cudaGraphExec_t* rollout_graphs;  // CPU: [slots][horizon][num_buffers]
     cudaGraphExec_t gpu_rollout_graph[2];  // GPU: full net+env horizon per slot
     cudaGraphExec_t train_cudagraph[2];  // per async slot; src pointers differ
@@ -1586,6 +1589,7 @@ __global__ void puf_stamp(unsigned long long* dst) {
 }
 
 #include "rnd.cu"
+#include "byol_repr.cuh"
 
 static void prepare_epoch(PuffeRL* pufferl, RolloutBuf src, int slot,
         cudaStream_t stream) {
@@ -1708,6 +1712,14 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
                 hypers->vtrace_rho_clip, hypers->vtrace_c_clip, stream);
         }
 
+        if (pufferl->byol) {
+            MinGRUActivations* net = (MinGRUActivations*)pufferl->train_activs.network;
+            Prec trunk = net->scan_bufs[hypers->num_layers - 1].out;
+            byol_repr_step(pufferl->byol, &primary->arch.encoder, graph.mb_obs,
+                trunk.data, graph.mb_actions.data, pufferl->act_sizes,
+                (int)rollouts->actions.shape[2], graph.mb_terminals.data, stream);
+        }
+
         ppo_loss_fwd_bwd(dec, p_logstd, graph,
             pufferl->act_sizes, pufferl->losses,
             hypers->clip_coef, hypers->vf_clip_coef, hypers->vf_coef,
@@ -1721,7 +1733,11 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         arch_backward(&primary->arch, primary->weights, pufferl->train_activs,
             grad_logits, grad_logstd, grad_values, stream,
             pufferl->rnd ? pufferl->rnd->v_g : NULL,
-            pufferl->rnd ? pufferl->rnd->vh_params : NULL);
+            pufferl->rnd ? pufferl->rnd->vh_params : NULL,
+            pufferl->byol ? pufferl->byol->dX : NULL,
+            pufferl->byol ? pufferl->byol->D : 0,
+            pufferl->byol ? pufferl->byol->coef : 0.0f,
+            pufferl->byol ? pufferl->byol->stats + 2 : NULL);
 
         Rnd* rnd = pufferl->rnd;
         if (pufferl->nccl_comm != NULL && hypers->world_size > 1) {
@@ -1733,10 +1749,19 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
                     rnd->trunk + 1, ncclFloat, ncclAvg, pufferl->nccl_comm, stream);
                 assert(result == ncclSuccess);
             }
+            if (pufferl->byol) {
+                ncclResult_t result = ncclAllReduce(pufferl->byol->grads,
+                    pufferl->byol->grads, pufferl->byol->nparams, ncclFloat,
+                    ncclAvg, pufferl->nccl_comm, stream);
+                assert(result == ncclSuccess);
+            }
         }
         muon_step(&pufferl->muon, primary->master_weights,
             USE_BF16 ? primary->param.data : NULL,
             pufferl->grad, hypers->max_grad_norm, stream);
+        if (pufferl->byol) {
+            byol_repr_update(pufferl->byol, primary->master_weights.data, stream);
+        }
         if (rnd) {
             rnd_update(rnd, rnd->vh_step, rnd->vh_params, rnd->vh_grads,
                 rnd->vh_m, rnd->vh_v, rnd->trunk + 1, NULL, stream);
@@ -2048,6 +2073,10 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .rnd_normalize = (int)puf_ini_get(ini, "train", "rnd_normalize"),
         .rnd_rows = (int)puf_ini_get(ini, "train", "rnd_rows"),
         .rnd_episodic = (int)puf_ini_get(ini, "train", "rnd_episodic"),
+        .byol_coef = (float)puf_ini_get(ini, "train", "byol_coef"),
+        .byol_lr = (float)puf_ini_get(ini, "train", "byol_lr"),
+        .byol_ema_tau = (float)puf_ini_get(ini, "train", "byol_ema_tau"),
+        .byol_hidden = (int)puf_ini_get(ini, "train", "byol_hidden"),
     };
     Dict vec_kwargs = {0};
     dict_copy(&vec_kwargs, puf_ini_section(ini, "vec", 0));
@@ -2267,6 +2296,12 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     assert(cudaMalloc((void**)&pufferl->d_perm, total_agents * sizeof(int)) == cudaSuccess);
 
     muon_init(&pufferl->muon, &primary->params_alloc, hypers.momentum, acts);
+    if (hypers.byol_coef > 0.0f) {
+        pufferl->byol = byol_repr_create(&primary->arch.encoder, acts,
+            hypers.hidden_size, hypers.byol_hidden, horizon, B_TT, act_n,
+            hypers.byol_coef, hypers.byol_lr, hypers.byol_ema_tau,
+            (unsigned)hypers.seed * 7919u);
+    }
 
     // Allocate all policy param/activ pools, then train grads + shared acts.
     for (int b = 0; b < pufferl->num_policies; b++) {
@@ -2329,6 +2364,10 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     pufferl->rnd = rnd_create(&pufferl->hypers, input_size,
         (unsigned)hypers.seed * 7919u, B_TT, total_agents, hypers.hidden_size,
         pufferl->nccl_comm, pufferl->train_stream);
+    if (pufferl->byol) {
+        byol_repr_ema(pufferl->byol, primary->master_weights.data, 0.0f,
+            pufferl->default_stream);
+    }
 
 #ifdef PUFFER_NETHACK
     nethack_policy_init(ini);
@@ -3680,6 +3719,9 @@ static PuffeRL* eval_make(Ini* ini, TrainContext* ctx, int mode, int render) {
     if (dict_find(puf_ini_section(ini, "env", 0), "pool")) {
         puf_ini_put(ini, "env.pool", "0");
     }
+    if (dict_find(puf_ini_section(ini, "train", 0), "byol_coef")) {
+        puf_ini_put(ini, "train.byol_coef", "0");
+    }
     int match = mode == EVAL_MATCH;
     long eval_agents = puf_ini_get(ini, "base", "eval_agents");
     if (render) {
@@ -4056,6 +4098,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         dict_set(&new_log, "perf/train", train_total);
         if (pufferl->rnd) {
             rnd_log(pufferl->rnd, &new_log, "");
+        }
+        if (pufferl->byol) {
+            byol_repr_log(pufferl->byol, &new_log);
         }
         memset(pufferl->profile.accum, 0, sizeof(pufferl->profile.accum));
 
