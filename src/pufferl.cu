@@ -348,6 +348,7 @@ typedef struct {
     int rnd_hidden, rnd_features, rnd_normalize, rnd_rows, rnd_episodic;
     float byol_coef, byol_lr, byol_ema_tau;
     int byol_hidden;
+    long byol_warmup_steps;
 } Hypers;
 
 // Rank / device context for one process in a multi-GPU train job.
@@ -1740,7 +1741,7 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             pufferl->rnd ? pufferl->rnd->vh_params : NULL,
             pufferl->byol ? pufferl->byol->dX : NULL,
             pufferl->byol ? pufferl->byol->D : 0,
-            pufferl->byol ? pufferl->byol->coef : 0.0f,
+            pufferl->byol ? pufferl->byol->coef_dev : NULL,
             pufferl->byol ? pufferl->byol->stats + 2 : NULL);
 
         Rnd* rnd = pufferl->rnd;
@@ -1826,6 +1827,16 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
             current_ukl = min_ukl + 0.5f * (hypers->uniform_kl_coef - min_ukl) * (1.0f + (float)cos(M_PI * s));
         }
         cudaMemcpyAsync(pufferl->ppo_bufs.uniform_kl_coef, &current_ukl,
+            sizeof(float), cudaMemcpyHostToDevice, train_stream);
+    }
+
+    if (pufferl->byol) {
+        double seen_steps = (double)(pufferl->global_step * hypers->world_size);
+        float scale = hypers->byol_warmup_steps > 0
+            ? fminf(1.0f, fmaxf(0.0f, (float)(seen_steps / (double)hypers->byol_warmup_steps)))
+            : 1.0f;
+        pufferl->byol->cur_coef = hypers->byol_coef * scale;
+        cudaMemcpyAsync(pufferl->byol->coef_dev, &pufferl->byol->cur_coef,
             sizeof(float), cudaMemcpyHostToDevice, train_stream);
     }
 
@@ -2081,6 +2092,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .byol_lr = (float)puf_ini_get(ini, "train", "byol_lr"),
         .byol_ema_tau = (float)puf_ini_get(ini, "train", "byol_ema_tau"),
         .byol_hidden = (int)puf_ini_get(ini, "train", "byol_hidden"),
+        .byol_warmup_steps = (long)puf_ini_get(ini, "train", "byol_warmup_steps"),
     };
     Dict vec_kwargs = {0};
     dict_copy(&vec_kwargs, puf_ini_section(ini, "vec", 0));
@@ -2371,6 +2383,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     if (pufferl->byol) {
         byol_repr_ema(pufferl->byol, primary->master_weights.data, 0.0f,
             pufferl->default_stream);
+        cudaStreamSynchronize(pufferl->default_stream);
     }
 
 #ifdef PUFFER_NETHACK
@@ -3871,9 +3884,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     }
 
     PuffeRL* pufferl = create_pufferl(ini, ctx);
-    int save_state = pufferl->rnd && ctx->world_size == 1 && !use_selfplay;
+    int save_state = (pufferl->rnd || pufferl->byol) && ctx->world_size == 1 && !use_selfplay;
     assert((!puf_ini_get(ini, "base", "resume") || save_state)
-        && "base.resume requires single-process RND training without selfplay");
+        && "base.resume requires single-process RND or BYOL training without selfplay");
     Selfplay selfplay = {0};
     if (use_selfplay) {
         char initial_checkpoint[4096];
@@ -3925,14 +3938,20 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         char path[4096];
         snprintf(path, sizeof(path), "%s/%016ld.bin", checkpoint_dir, step);
         pufferl_load_policy(pufferl, 0, path);
-        snprintf(path, sizeof(path), "%s/%016ld.rnd", checkpoint_dir, step);
-        rnd_load(pufferl->rnd, path);
-        // Episodes restart on resume. Discard hidden states from the previous games.
-        rnd_reset_carries(pufferl->rnd);
+        if (pufferl->rnd) {
+            snprintf(path, sizeof(path), "%s/%016ld.rnd", checkpoint_dir, step);
+            rnd_load(pufferl->rnd, path);
+            // Episodes restart on resume. Discard hidden states from the previous games.
+            rnd_reset_carries(pufferl->rnd);
+        }
+        if (pufferl->byol) {
+            snprintf(path, sizeof(path), "%s/%016ld.byol", checkpoint_dir, step);
+            byol_repr_load(pufferl->byol, path, pufferl->default_stream);
+        }
         pufferl->epoch = step / batch_size;
         pufferl->global_step = pufferl->last_log_step = step;
-        fprintf(stderr, "[rnd] resumed step %ld, sample clock %u\n",
-            step, pufferl->rnd->sample_step);
+        fprintf(stderr, "[resume] resumed step %ld (rnd=%d byol=%d)\n",
+            step, pufferl->rnd != NULL, pufferl->byol != NULL);
     }
     long checkpoint_interval = puf_ini_get(ini, "base", "checkpoint_interval");
     char target_key[128];
@@ -4024,11 +4043,17 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
                     (uint32_t)pufferl->epoch, saved_checkpoint,
                     epoch == train_epochs - 1 ? "final" : "periodic");
                 if (save_state) {
-                    // Publish momentum and the step only after both matching files exist.
+                    // Publish momentum and the step only after matching state files exist.
                     char path[4096], tmp[4096];
                     long step = pufferl->global_step;
-                    snprintf(path, sizeof(path), "%s/%016ld.rnd", checkpoint_dir, step);
-                    rnd_save(pufferl->rnd, path);
+                    if (pufferl->rnd) {
+                        snprintf(path, sizeof(path), "%s/%016ld.rnd", checkpoint_dir, step);
+                        rnd_save(pufferl->rnd, path);
+                    }
+                    if (pufferl->byol) {
+                        snprintf(path, sizeof(path), "%s/%016ld.byol", checkpoint_dir, step);
+                        byol_repr_save(pufferl->byol, path);
+                    }
                     snprintf(tmp, sizeof(tmp), "%s/state.tmp.%d", checkpoint_dir, getpid());
                     FILE* fp = fopen(tmp, "wb");
                     assert(fp && fwrite(&step, sizeof(step), 1, fp) == 1);

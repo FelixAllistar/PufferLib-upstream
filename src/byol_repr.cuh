@@ -7,7 +7,8 @@
 
 struct ByolRepr {
     int trunk, D, H, T, mb_elems, act_n;
-    float coef, lr, tau;
+    float coef, cur_coef, lr, tau;
+    float* coef_dev;
     long ema_size, nparams;
     void* ema_w;
     void* ema_acts;
@@ -126,7 +127,13 @@ __global__ void byol_repr_loss_k(float* z, const float* bias,
         return;
     }
     float len = sqrtf(byol_warp_sum(xx));
-    float sx = 1.0f / fmaxf(len, 1e-6f);
+    if (len < 1e-6f) {
+        for (int j = lane; j < F; j += 32) {
+            dz[base + j] = 0.0f;
+        }
+        return;
+    }
+    float sx = 1.0f / len;
     float sy = 1.0f / fmaxf(sqrtf(byol_warp_sum(yy)), 1e-6f);
     float dot = 0.0f, loss = 0.0f;
     for (int j = lane; j < F; j += 32) {
@@ -135,7 +142,7 @@ __global__ void byol_repr_loss_k(float* z, const float* bias,
         dot += u * d;
         loss += d * d;
     }
-    dot = len >= 1e-6f ? byol_warp_sum(dot) : 0.0f;
+    dot = byol_warp_sum(dot);
     loss = byol_warp_sum(loss);
     for (int j = lane; j < F; j += 32) {
         float u = z[base + j] * sx;
@@ -153,7 +160,7 @@ __global__ void byol_repr_step_inc_k(int* step) {
 }
 
 __global__ void byol_repr_adam_k(float* p, const float* g, float* m, float* v,
-        const int* step_ptr, long n, float lr) {
+        const int* step_ptr, long n, long ob1, long oW2, long ob2, float lr) {
     long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
     if (i >= n) {
         return;
@@ -166,7 +173,8 @@ __global__ void byol_repr_adam_k(float* p, const float* g, float* m, float* v,
     v[i] = vi;
     float mhat = mi / (1.0f - powf(0.9f, (float)t));
     float vhat = vi / (1.0f - powf(0.999f, (float)t));
-    p[i] = p[i] * (1.0f - lr * 0.05f) - lr * mhat / (sqrtf(vhat) + 1e-8f);
+    float decay = (i < ob1 || (i >= oW2 && i < ob2)) ? (1.0f - lr * 0.05f) : 1.0f;
+    p[i] = p[i] * decay - lr * mhat / (sqrtf(vhat) + 1e-8f);
 }
 
 static void byol_mm(cudaStream_t s, cublasOperation_t op_a, cublasOperation_t op_b,
@@ -193,6 +201,7 @@ static ByolRepr* byol_repr_create(Encoder* enc, Allocator* acts, int trunk, int 
     c->mb_elems = mb_elems;
     c->act_n = act_n;
     c->coef = coef;
+    c->cur_coef = coef;
     c->lr = lr;
     c->tau = tau;
 
@@ -239,6 +248,10 @@ static ByolRepr* byol_repr_create(Encoder* enc, Allocator* acts, int trunk, int 
     err = cudaMalloc(&c->stats, 4 * sizeof(float));
     assert(err == cudaSuccess);
     err = cudaMemset(c->stats, 0, 4 * sizeof(float));
+    assert(err == cudaSuccess);
+    err = cudaMalloc(&c->coef_dev, sizeof(float));
+    assert(err == cudaSuccess);
+    err = cudaMemcpy(c->coef_dev, &c->cur_coef, sizeof(float), cudaMemcpyHostToDevice);
     assert(err == cudaSuccess);
 
     float* hp = (float*)calloc((size_t)off, sizeof(float));
@@ -334,8 +347,47 @@ static void byol_repr_update(ByolRepr* c, const float* online, cudaStream_t s) {
     }
     byol_repr_step_inc_k<<<1, 1, 0, s>>>(c->step);
     byol_repr_adam_k<<<(unsigned)((c->nparams + BLOCK_SIZE - 1) / BLOCK_SIZE), BLOCK_SIZE, 0, s>>>(
-        c->params, c->grads, c->adam_m, c->adam_v, c->step, c->nparams, c->lr);
+        c->params, c->grads, c->adam_m, c->adam_v, c->step,
+        c->nparams, c->ob1, c->oW2, c->ob2, c->lr);
     byol_repr_ema(c, online, c->tau, s);
+}
+
+static void byol_repr_save(ByolRepr* c, const char* path) {
+    if (!c) {
+        return;
+    }
+    char tmp[4096];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, getpid());
+    FILE* fp = fopen(tmp, "wb");
+    assert(fp);
+    long hdr[2] = {c->ema_size, c->nparams};
+    assert(fwrite(hdr, sizeof(hdr), 1, fp) == 1);
+    rnd_write_dev(fp, c->step, sizeof(int));
+    rnd_write_dev(fp, c->ema_fp32, (size_t)c->ema_size * sizeof(float));
+    rnd_write_dev(fp, c->params, (size_t)c->nparams * sizeof(float));
+    rnd_write_dev(fp, c->adam_m, (size_t)c->nparams * sizeof(float));
+    rnd_write_dev(fp, c->adam_v, (size_t)c->nparams * sizeof(float));
+    assert(fclose(fp) == 0 && rename(tmp, path) == 0);
+}
+
+static void byol_repr_load(ByolRepr* c, const char* path, cudaStream_t s) {
+    if (!c) {
+        return;
+    }
+    FILE* fp = fopen(path, "rb");
+    assert(fp && "base.resume missing .byol state file");
+    long hdr[2] = {0, 0};
+    assert(fread(hdr, sizeof(hdr), 1, fp) == 1);
+    assert(hdr[0] == c->ema_size && hdr[1] == c->nparams);
+    rnd_read_dev(fp, c->step, sizeof(int));
+    rnd_read_dev(fp, c->ema_fp32, (size_t)c->ema_size * sizeof(float));
+    rnd_read_dev(fp, c->params, (size_t)c->nparams * sizeof(float));
+    rnd_read_dev(fp, c->adam_m, (size_t)c->nparams * sizeof(float));
+    rnd_read_dev(fp, c->adam_v, (size_t)c->nparams * sizeof(float));
+    assert(fgetc(fp) == EOF && !ferror(fp));
+    fclose(fp);
+    byol_repr_ema(c, c->ema_fp32, 1.0f, s);
+    cudaStreamSynchronize(s);
 }
 
 static void byol_repr_log(ByolRepr* c, Dict* out) {
@@ -344,7 +396,7 @@ static void byol_repr_log(ByolRepr* c, Dict* out) {
     cudaMemcpy(h, c->stats, sizeof(h), cudaMemcpyDeviceToHost);
     cudaMemset(c->stats, 0, sizeof(h));
     float loss = h[1] > 0.0f ? h[0] / h[1] : 0.0f;
-    float gr = h[3] > 1e-12f ? c->coef * sqrtf(h[2] / h[3]) : 0.0f;
+    float gr = h[3] > 1e-12f ? c->cur_coef * sqrtf(h[2] / h[3]) : 0.0f;
     if (h[1] > 0.0f) {
         dict_set(out, "byol/loss", loss);
     }
@@ -352,8 +404,8 @@ static void byol_repr_log(ByolRepr* c, Dict* out) {
         dict_set(out, "byol/grad_ratio", gr);
     }
     if (calls < 10 || calls % 100 == 0) {
-        fprintf(stderr, "[byol_repr] call=%d loss=%.4f grad_ratio=%.4f (valid=%.0f)\n",
-            calls, loss, gr, h[1]);
+        fprintf(stderr, "[byol_repr] call=%d coef=%.4f loss=%.4f grad_ratio=%.4f (valid=%.0f)\n",
+            calls, c->cur_coef, loss, gr, h[1]);
     }
     calls++;
 }
