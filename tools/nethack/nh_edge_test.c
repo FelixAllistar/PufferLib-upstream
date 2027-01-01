@@ -144,7 +144,7 @@ static void inspect_scenario(const Scenario* sc, unsigned seed) {
         if (g == NETHACK_GLYPH_BOULDER) n_boulder++;
         if (g != NETHACK_GLYPH_CMAP_OFF && g != NETHACK_PAD_GLYPH) {
             if (nethack_terrc_class(g) == 255) n_dropped_radar++;
-            if (nethack_locc_base(g) == 45) {
+            if (nethack_locc_base(g) == 47) {
                 n_other_crop++;
                 if (first_oth_g < 0) first_oth_g = g;
             }
@@ -213,31 +213,44 @@ static void test_reward_hacks_and_bugs(void) {
     printf("\n=== REWARD-HACK & LATE-GAME MECHANIC STRESS TESTS ===\n");
     Env* env = (Env*)calloc(1, sizeof(Env));
 
-    /* 1. Test D1 UP mask with Amulet of Yendor */
-    make_env(env, 701);
-    if (apply_spec(env, "xl 16\nitem the Amulet of Yendor\nlevel doom:1 at up\n") == 0) {
-        int up_ok = env->agents[0].action_mask[NETHACK_ACT_UP];
-        printf("  [TEST 1: D1 UP w/ Amulet] depth=%ld terrain=%d mask[UP]=%d  --> %s\n",
-               env->blstats[NLE_BL_DEPTH], nle_terrain_underfoot(env->ctx), up_ok,
-               up_ok ? "OK" : "BUG: MASKED OFF (BLOCKS ASCENSION TO PLANE OF EARTH!)");
+    /* 1. Test D1 UP mask WITHOUT vs WITH Amulet of Yendor */
+    make_env(env, 700);
+    if (apply_spec(env, "xl 16\nlevel doom:1 at up\n") == 0) {
+        int up_no_amu = env->agents[0].action_mask[NETHACK_ACT_UP];
+        printf("  [TEST 1a: D1 UP w/o Amulet] depth=%ld mask[UP]=%d  --> %s\n",
+               env->blstats[NLE_BL_DEPTH], up_no_amu,
+               up_no_amu == 0 ? "OK (early escape still blocked)" : "BUG: EARLY ESCAPE UNMASKED!");
+        assert(up_no_amu == 0);
     }
     free_env(env);
 
-    /* 2. Test underleveled arrival eating special_seen milestone forever */
+    make_env(env, 701);
+    if (apply_spec(env, "xl 16\nitem the Amulet of Yendor\nlevel doom:1 at up\n") == 0) {
+        int up_ok = env->agents[0].action_mask[NETHACK_ACT_UP];
+        printf("  [TEST 1b: D1 UP w/ Amulet]  depth=%ld terrain=%d mask[UP]=%d  --> %s\n",
+               env->blstats[NLE_BL_DEPTH], nle_terrain_underfoot(env->ctx), up_ok,
+               up_ok ? "OK (Ascension to Plane of Earth unblocked!)" : "BUG: MASKED OFF!");
+        assert(up_ok == 1);
+    }
+    free_env(env);
+
+    /* 2. Test underleveled arrival does NOT burn paid.special (telemetry special_seen still updates) */
     make_env(env, 702);
     if (apply_spec(env, "xl 5\nitem worn blessed +2 gray dragon scale mail\nlevel medusa at up\n") == 0) {
         env->special_seen = 0;
+        env->paid.special = 0;
         env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
         puf_step(env);
         float r_early = env->rew_comp[8];
-        int sp_after_early = env->special_seen;
-        printf("  [TEST 2: Underleveled Medusa Arrival] depth=%ld xl=%ld ready=%d sp_seen=0x%x special_rew=%.3f  --> %s\n",
+        int sp_seen = env->special_seen;
+        int sp_paid = env->paid.special;
+        printf("  [TEST 2: Underleveled Medusa Arrival] depth=%ld xl=%ld ready=%d seen=0x%x paid=0x%x rew=%.3f  --> %s\n",
                env->blstats[NLE_BL_DEPTH], env->blstats[NLE_BL_XP],
                nh_school_ready((int)env->blstats[NLE_BL_DEPTH], env->blstats[NLE_BL_XP]),
-               sp_after_early, r_early,
-               (sp_after_early & 1) && r_early == 0.0f
-                   ? "BUG: special_seen BIT BURNED WITH 0 REWARD (PERMANENTLY LOST EVEN IF LEVEL UP LATER!)"
-                   : "OK");
+               sp_seen, sp_paid, r_early,
+               ((sp_seen & 1) && (sp_paid & 1) == 0 && r_early == 0.0f)
+                   ? "OK (telemetry seen=1, paid=0 NOT burned!)" : "BUG: BURNED OR WRONG!");
+        assert((sp_seen & 1) && (sp_paid & 1) == 0);
     }
     free_env(env);
 
@@ -312,7 +325,7 @@ static void test_reward_hacks_and_bugs(void) {
     }
     free_env(env);
 
-    /* 7. Test underleveled gear_bits & intr_bits permanent burn */
+    /* 7. Test underleveled gear_bits & intr_bits NOT burned, then pays when ready */
     make_env(env, 707);
     if (apply_spec(env, "xl 2\nintrinsic fire_res\nitem uncursed +1 leather armor\nlevel doom:15 at up\n") == 0) {
         env->paid.gear_bits = 0;
@@ -328,12 +341,34 @@ static void test_reward_hacks_and_bugs(void) {
         env->agents[0].actions[0] = (float)NETHACK_ACT_WEAR;
         env->agents[0].actions[1 + head] = (float)pick;
         puf_step(env);
-        printf("  [TEST 7: Underleveled Gear+Intr Burn] depth=%ld xl=%ld ready=%d paid_gear=0x%x(r=%.3f) paid_intr=0x%x(r=%.3f)  --> %s\n",
-               env->blstats[NLE_BL_DEPTH], env->blstats[NLE_BL_XP],
-               nh_school_ready((int)env->blstats[NLE_BL_DEPTH], env->blstats[NLE_BL_XP]),
-               env->paid.gear_bits, env->rew_comp[9], env->paid.intr_bits, env->rew_comp[11],
-               ((env->paid.gear_bits && env->rew_comp[9] == 0.0f) || (env->paid.intr_bits && env->rew_comp[11] == 0.0f))
-                   ? "BUG: BIT BURNED WITH 0 REWARD WHILE UNDERLEVELED!" : "OK");
+        int g_under = env->paid.gear_bits, i_under = env->paid.intr_bits;
+        /* Now verify leveling up to XL 15 pays both deferred milestones cleanly! */
+        char err[128] = "";
+        nle_build(env->ctx, &env->obs, "keep\nxl 15\n", err, sizeof(err));
+        nethack_drain_prompts(env);
+        nle_obs_refresh(env->ctx, &env->obs);
+        memset(env->agents[0].actions, 0, NUM_ATNS * sizeof(float));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        printf("  [TEST 7: Underleveled Gear+Intr Deferred Pay] under:(g=0x%x,i=0x%x) after_XL15:(g=0x%x r=%.3f, i=0x%x r=%.3f)  --> %s\n",
+               g_under, i_under, env->paid.gear_bits, env->rew_comp[9], env->paid.intr_bits, env->rew_comp[11],
+               (g_under == 0 && i_under == 0 && env->rew_comp[9] > 0.0f && env->rew_comp[11] > 0.0f)
+                   ? "OK (deferred cleanly, paid on XL15!)" : "BUG!");
+        assert(g_under == 0 && i_under == 0 && env->rew_comp[9] > 0.0f && env->rew_comp[11] > 0.0f);
+    }
+    free_env(env);
+
+    /* 7b. Test Elemental Plane (negative depth D=-1) pays floor + descent reward once */
+    make_env(env, 711);
+    if (apply_spec(env, "xl 22\nitem the Amulet of Yendor\nlevel earth at up\n") == 0) {
+        memset(&env->paid.floors, 0, sizeof(env->paid.floors));
+        memset(env->agents[0].actions, 0, NUM_ATNS * sizeof(float));
+        env->agents[0].actions[0] = (float)NETHACK_ACT_SEARCH;
+        puf_step(env);
+        printf("  [TEST 7b: Plane of Earth (D=%ld) Floor+Descent] floor_r=%.3f descent_r=%.3f  --> %s\n",
+               env->blstats[NLE_BL_DEPTH], env->rew_comp[5], env->rew_comp[4],
+               (env->rew_comp[5] > 0.0f && env->rew_comp[4] > 0.0f) ? "OK (Planes rewarded!)" : "BUG: PLANES SKIPPED!");
+        assert(env->rew_comp[5] > 0.0f && env->rew_comp[4] > 0.0f);
     }
     free_env(env);
 
@@ -365,7 +400,7 @@ static void test_reward_hacks_and_bugs(void) {
                 if (g == NETHACK_GLYPH_CMAP_OFF + 33) n_ice++;
                 if (g == NETHACK_GLYPH_CMAP_OFF + 58) n_port++;
                 if (g >= NETHACK_GLYPH_CMAP_OFF + 42 && g <= NETHACK_GLYPH_CMAP_OFF + 64 && g != NETHACK_GLYPH_CMAP_OFF + 58) n_trap++;
-                if (g != NETHACK_GLYPH_CMAP_OFF && g != NETHACK_PAD_GLYPH && nethack_locc_base(g) == 45) {
+                if (g != NETHACK_GLYPH_CMAP_OFF && g != NETHACK_PAD_GLYPH && nethack_locc_base(g) == 47) {
                     n_oth++;
                     if (first_g < 0) first_g = g;
                 }
@@ -454,10 +489,10 @@ static void test_reward_hacks_and_bugs(void) {
         }
     }
     printf(" (total=%d)\n", n_rad_drop);
-    printf("    Crop-other (class=45) terrain/trap/special CMAP indices (24..68):");
+    printf("    Crop-other (class=47) terrain/trap/special CMAP indices (24..68):");
     for (int ci = 24; ci <= 68; ci++) {
         int g = NETHACK_GLYPH_CMAP_OFF + ci;
-        if (nethack_locc_base(g) == 45) {
+        if (nethack_locc_base(g) == 47) {
             printf(" %d", ci);
             n_crp_oth++;
         }
