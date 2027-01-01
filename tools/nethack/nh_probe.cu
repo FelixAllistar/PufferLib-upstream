@@ -2627,7 +2627,9 @@ int main(int argc, char **argv) {
     }
 
     int unpacked = strcmp(cfg.raw_mode, "bytes") != 0;
-    int c_off_eff = cfg.crop_off >= 0 ? cfg.crop_off : ((int)raw_dim == V7_RAW_DIM ? OFF_CROP : -1);
+    int c_off_eff = cfg.crop_off >= 0 ? cfg.crop_off
+        : ((int)raw_dim == V7_RAW_DIM ? OFF_CROP
+           : ((int)raw_dim == V8_RAW_DIM ? V8_OFF_CROP : -1));
     int has_crop = unpacked && c_off_eff >= 0 && c_off_eff + CROP_GRID * 2 <= (int)raw_dim;
     int raw_feat_dim = (unpacked && (int)raw_dim == V7_RAW_DIM && has_crop)
         ? V7_FEAT_DIM
