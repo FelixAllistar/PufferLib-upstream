@@ -310,6 +310,7 @@ typedef struct {
     float clip_coef;
     float vf_clip_coef;
     float vf_coef;
+    float reward_clip;
     float ent_coef;
     float min_ent_coef_ratio;
     bool anneal_ent_coef;
@@ -1482,9 +1483,12 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
     transpose_102<<<grid_size(T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
         rollouts->action_mask.data, src.action_mask.data, T, B, mask_c);
 
-    clamp_precision_kernel<<<grid_size(
-        numel(rollouts->rewards.shape)), BLOCK_SIZE, 0, stream>>>(
-        rollouts->rewards.data, -1.0f, 1.0f, numel(rollouts->rewards.shape));
+    if (hypers->reward_clip > 0.0f) {
+        clamp_precision_kernel<<<grid_size(
+            numel(rollouts->rewards.shape)), BLOCK_SIZE, 0, stream>>>(
+            rollouts->rewards.data, -hypers->reward_clip, hypers->reward_clip,
+            numel(rollouts->rewards.shape));
+    }
 
     if (hypers->reset_every_horizon || src.initial_states.data == NULL) {
         cudaMemsetAsync(pufferl->train_state.data, 0,
@@ -1790,6 +1794,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .clip_coef = puf_ini_get(ini, "train", "clip_coef"),
         .vf_clip_coef = puf_ini_get(ini, "train", "vf_clip_coef"),
         .vf_coef = puf_ini_get(ini, "train", "vf_coef"),
+        .reward_clip = puf_ini_get(ini, "train", "reward_clip"),
         .ent_coef = puf_ini_get(ini, "train", "ent_coef"),
         .min_ent_coef_ratio = puf_ini_get(ini, "train", "min_ent_coef_ratio"),
         .anneal_ent_coef = puf_ini_get(ini, "train", "anneal_ent_coef") != 0,
