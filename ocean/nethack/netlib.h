@@ -202,7 +202,9 @@ static inline unsigned char nethack_locc_base(int g) {
     if (g >= NETHACK_GLYPH_PET_OFF && g < NETHACK_GLYPH_INVIS) return 39; // pet
     if (g == NETHACK_GLYPH_INVIS) return 43;        // invisible marker
     if (g >= NETHACK_GLYPH_DET_OFF && g < NETHACK_GLYPH_BODY_OFF) return 42; // detected (peace->44)
-    return 45;                                      // other
+    if (g >= 5595 && g < 5976) return 45;           // statue (Medusa/Castle/traps)
+    if (g >= 5589 && g < 5595) return 46;           // warning blip (unseen monster)
+    return 47;                                      // effect/poisoncloud/other
 }
 
 // 20-class terrain radar LUT (0..17 legacy + 18 water/lava + 19 magic portal; 255 ignored).
@@ -215,19 +217,20 @@ static inline unsigned char nethack_terrc_class(int g) {
     if (ci == 31) return 3;                         // fountain
     if (ci == 30) return 4;                         // sink
     if (ci == 29) return 5;                         // throne
-    if (ci >= 12 && ci <= 14) return 6;             // open door
-    if (ci == 15 || ci == 16) return 7;             // closed door
+    if ((ci >= 12 && ci <= 14) || ci == 35 || ci == 36) return 6; // open door / drawbridge
+    if (ci == 15 || ci == 16 || ci == 37 || ci == 38) return 7;   // closed door / drawbridge
     if (ci == 58) return 19;                        // magic portal
-    if (ci >= 42 && ci <= 64) return 8;             // trap
+    if ((ci >= 42 && ci <= 64) || ci == 77) return 8; // trap / poison cloud
     if (ci == 28) return 9;                         // grave
     if (ci >= 1 && ci <= 11) return 10;             // wall
     if (ci == 17 || ci == 18) return 11;            // bars/tree
     if (ci == 0) return 12;                         // stone
-    if (ci >= 19 && ci <= 22) return 13;            // floor/corridor
+    if ((ci >= 19 && ci <= 22) || ci == 33 || ci == 39 || ci == 40) return 13; // floor/ice/air/cloud
     if (ci == 32 || ci == 34 || ci == 41) return 18; // water/lava
     if (g == NETHACK_GLYPH_BOULDER) return 17;      // boulder
     if ((g >= NETHACK_GLYPH_OBJ_LO && g < NETHACK_GLYPH_OBJ_HI)
         || (g >= NETHACK_GLYPH_BODY_OFF && g < NETHACK_GLYPH_BODY_HI)) return 14; // item/corpse
+    if (g >= 5589 && g < 5595) return 15;           // warning blip -> monster sector
     int sp = nethack_mon_species(g);
     if (sp >= 0) return sp == NETHACK_PM_SHOPKEEPER ? 16 : 15; // shopkeeper / monster
     return 255;
