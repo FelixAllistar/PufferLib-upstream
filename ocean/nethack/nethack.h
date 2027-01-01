@@ -44,6 +44,11 @@ extern int nle_spells(nle_ctx_t*, short*, signed char*, signed char*, int*, int)
 extern int nle_cast_blocked(nle_ctx_t*);
 extern int nle_kick_blocked(nle_ctx_t*);
 extern int nle_intrinsics(nle_ctx_t*);
+extern int nle_known_props(nle_ctx_t*);
+extern int nle_spellprot(nle_ctx_t*);
+extern int nle_seen_traps(nle_ctx_t*, short*, int);
+extern void nle_utrap_state(nle_ctx_t*, int*, int*);
+extern int nle_inv_weights(nle_ctx_t*, unsigned char*, int);
 extern void nle_end(nle_ctx_t*);
 extern void nle_identity(nle_ctx_t*, int*, int*, int*, int*);
 extern void nle_killer_name(nle_ctx_t*, char*, int);
@@ -151,6 +156,7 @@ struct Env {
     // action masks: handless-form belief, zero-time refusal memory
     int cant_hold; long cant_hold_t;
     int prev_dir;
+    int prev_zero_turn;
     int zt_n, zt_verb[32], zt_slot[32], zt_dir[32], zt_cnt[32]; long zt_x, zt_y, zt_d, zt_t;
 
     // reward-delta trackers
@@ -735,7 +741,7 @@ static void nethack_pack_obs(Nethack* env) {
         q[3] = known ? env->spell_knows[s] : 0;
     }
 
-    extra[NETHACK_EXTRA_INTRINS] = nle_intrinsics(env->ctx);
+    extra[NETHACK_EXTRA_INTRINS] = nle_known_props(env->ctx);
     extra[NETHACK_EXTRA_ROLEOH + env->role_idx] = 1;
     extra[NETHACK_EXTRA_ROLEOH + 13 + env->race_idx] = 1;
     extra[NETHACK_EXTRA_ROLEOH + 18 + env->gend_idx] = 1;
@@ -745,6 +751,19 @@ static void nethack_pack_obs(Nethack* env) {
     if (wcap < 1) wcap = 1;
     extra[NETHACK_EXTRA_WEIGHT + 0] = (int)(100L * wt / wcap);
     extra[NETHACK_EXTRA_WEIGHT + 1] = wcap;
+
+    int inv_n = 0;
+    for (int i = 0; i < NETHACK_INV_SLOTS; i++)
+        if (env->inv_oclasses[i] < NETHACK_NUM_OCLASSES) inv_n++;
+    int ut_act = 0, ut_typ = -1;
+    nle_utrap_state(env->ctx, &ut_act, &ut_typ);
+    extra[NETHACK_EXTRA_WEIGHT_RAW] = wt < 0 ? 0 : (wt > 2000 ? 2000 : wt);
+    extra[NETHACK_EXTRA_UTRAP] = ut_act ? (1 + ut_typ) : 0;
+    extra[NETHACK_EXTRA_INVN] = inv_n;
+    extra[NETHACK_EXTRA_SPELLPROT] = nle_spellprot(env->ctx);
+    extra[NETHACK_EXTRA_FLAGS] = ((env->internal[6] & 4) ? 1 : 0)
+        | (env->prev_zero_turn ? 2 : 0)
+        | (wt > 600 ? 4 : 0);
 
     long price = nle_shop_price(env->ctx);
     long gold = env->blstats[NLE_BL_GOLD];
@@ -768,7 +787,7 @@ static void nethack_pack_obs(Nethack* env) {
     }
     unsigned char* iv = obs + NETHACK_OFF_INV;
     unsigned char* eq = obs + NETHACK_OFF_EQIDX;
-    eq[0] = eq[1] = eq[2] = eq[3] = eq[4] = eq[5] = 255;
+    memset(eq, 255, NETHACK_EQIDX_N);
     int nworn = 0, nring = 0;
     for (int i = 0; i < NETHACK_INV_SLOTS; i++) {
         int occ = env->inv_oclasses[i] < NETHACK_NUM_OCLASSES;
@@ -788,6 +807,10 @@ static void nethack_pack_obs(Nethack* env) {
                 if (ot >= 178 && ot <= 188 && eq[2] == 255) eq[2] = (unsigned char)i;
                 else if (ot >= 150 && ot <= 177 && nring < 2) eq[3 + nring++] = (unsigned char)i;
                 else if (ot >= 207 && ot <= 209 && eq[5] == 255) eq[5] = (unsigned char)i;
+                int cat = (ot >= 0 && ot < NH_NUM_OBJECTS) ? nh_obj_armcat[ot] : -1;
+                int es = cat == 0 ? 7 : cat == 2 ? 8 : cat == 3 ? 9
+                       : cat == 4 ? 10 : cat == 5 ? 11 : cat == 6 ? 12 : -1;
+                if (es >= 0 && eq[es] == 255) eq[es] = (unsigned char)i;
             }
         }
     }
@@ -802,6 +825,7 @@ static void nethack_pack_obs(Nethack* env) {
         it[2*i + 0] = (unsigned char)(g & 0xffu);
         it[2*i + 1] = (unsigned char)((g >> 8) & 0xffu);
     }
+    nle_inv_weights(env->ctx, obs + NETHACK_OFF_INVWT, NETHACK_INV_SLOTS);
 
     // Single-pass map scan: obj_mem, mon/item tokens (boulders filtered),
     // 18-class terrain radar + 12 landmarks + RND absolute bins/item-dist
@@ -915,6 +939,27 @@ static void nethack_pack_obs(Nethack* env) {
         idp[2*i + 1] = (unsigned char)((idist[i] >> 8) & 0xffu);
     }
 
+    // Seen trap tokens (t->tseen == 1 only, sorted by Chebyshev distance)
+    short seen_tr[4 * NETHACK_KT];
+    int ntr = nle_seen_traps(env->ctx, seen_tr, NETHACK_KT);
+    int underfoot_trap_ttyp = 0;
+    unsigned char* tp = obs + NETHACK_OFF_TOKT;
+    memset(tp, 0, NETHACK_KT * NETHACK_TOKT_F);
+    for (int k = 0; k < ntr; k++) {
+        int ttyp = seen_tr[4*k + 0], tx = seen_tr[4*k + 1], ty = seen_tr[4*k + 2];
+        int occ = seen_tr[4*k + 3];
+        int dx = tx - hx_c, dy = ty - hy_c;
+        int uf = (dx == 0 && dy == 0);
+        if (uf) underfoot_trap_ttyp = ttyp;
+        int in_crop = (abs(dx) <= NETHACK_CROP / 2 && abs(dy) <= NETHACK_CROP / 2);
+        unsigned char* e = tp + k * NETHACK_TOKT_F;
+        e[0] = (unsigned char)ttyp;
+        e[1] = (unsigned char)(signed char)dx;
+        e[2] = (unsigned char)(signed char)dy;
+        e[3] = (unsigned char)((uf ? 1 : 0) | (occ ? 2 : 0) | (in_crop ? 4 : 0)
+            | (ttyp == 17 ? 8 : 0));
+    }
+
     // Pack 9x9 egocentric raw glyph crop + peaceful bitplane (player-fair:
     // only queries nle_peaceful_at for displayed non-pet monsters)
     unsigned char* crp = obs + NETHACK_OFF_CROP;
@@ -926,10 +971,17 @@ static void nethack_pack_obs(Nethack* env) {
         int g = (r < 0 || r >= NH_ROWS || c < 0 || c >= NH_COLS)
               ? NETHACK_PAD_GLYPH : env->glyphs[r * NH_COLS + c];
         if (g < 0 || g > NETHACK_PAD_GLYPH) g = NETHACK_PAD_GLYPH;
+        int peace_g = g;
+        if (p == NETHACK_CROP_GRID / 2 && underfoot_trap_ttyp > 0
+            && !(g >= NETHACK_GLYPH_OBJ_LO && g < NETHACK_GLYPH_OBJ_HI)
+            && !(g >= NETHACK_GLYPH_BODY_OFF && g < NETHACK_GLYPH_BODY_HI)) {
+            g = NETHACK_GLYPH_CMAP_OFF + 41 + underfoot_trap_ttyp;
+            peace_g = NETHACK_PAD_GLYPH;
+        }
         crp[2*p + 0] = (unsigned char)(g & 0xffu);
         crp[2*p + 1] = (unsigned char)((g >> 8) & 0xffu);
-        if (((g >= 0 && g < NETHACK_NUMMONS)
-             || (g >= NETHACK_GLYPH_DET_OFF && g < NETHACK_GLYPH_BODY_OFF))
+        if (((peace_g >= 0 && peace_g < NETHACK_NUMMONS)
+             || (peace_g >= NETHACK_GLYPH_DET_OFF && peace_g < NETHACK_GLYPH_BODY_OFF))
             && nle_peaceful_at(env->ctx, c + 1, r)) {
             cpc[p >> 3] |= (unsigned char)(1u << (p & 7));
         }
@@ -1200,6 +1252,7 @@ static void nethack_start_game(Nethack* env) {
     env->engid_tested = 0;
     env->enh_ready = 0;
     env->cant_hold = 0; env->cant_hold_t = 0;
+    env->prev_zero_turn = 0;
     env->zt_n = 0; env->prev_dir = -1;
     memset(&env->paid, 0, sizeof(env->paid));
     memset(&env->stats, 0, sizeof(env->stats));
@@ -1900,12 +1953,16 @@ void puf_step(Nethack* env) {
     // zero-time memory: no clock, no move = refused, whatever the message said
     if (!env->obs.done && env->blstats[NLE_BL_TIME] == time_before && env->blstats[NLE_BL_X] == hx0
         && env->blstats[NLE_BL_Y] == hy0 && env->blstats[NLE_BL_DEPTH] == hd0) {
+        env->prev_zero_turn = 1;
         if (!env->zt_n || !nethack_zt_world_same(env)) { env->zt_n = 0; env->zt_x = hx0; env->zt_y = hy0; env->zt_d = hd0; env->zt_t = time_before; }
         int dup = 0;
         for (int k = 0; k < env->zt_n; k++)
             if (env->zt_verb[k] == verb && env->zt_slot[k] == slot && env->zt_dir[k] == env->prev_dir) { dup = 1; env->zt_cnt[k]++; }
         if (!dup && env->zt_n < 32) { env->zt_verb[env->zt_n] = verb; env->zt_slot[env->zt_n] = slot; env->zt_dir[env->zt_n] = env->prev_dir; env->zt_cnt[env->zt_n] = 1; env->zt_n++; }
-    } else env->zt_n = 0;
+    } else {
+        env->prev_zero_turn = 0;
+        env->zt_n = 0;
+    }
     nethack_auto_enhance(env);
 
     if (bad_pick) env->stats.illegal_actions++;

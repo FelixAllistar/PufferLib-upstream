@@ -212,25 +212,40 @@ static void run_semantic_unit_tests(Nethack* env) {
     assert(nethack_locc_base(2359 + 41) == 16); // moat/water
     assert(nethack_locc_base(2359 + 34) == 17); // lava
     assert(nethack_locc_base(2359 + 52) == 18); // pit
-    assert(nethack_locc_base(2359 + 53) == 18); // spiked pit
-    assert(nethack_locc_base(2359 + 54) == 19); // hole
-    assert(nethack_locc_base(2359 + 55) == 19); // trapdoor
-    assert(nethack_locc_base(2359 + 42) == 20); // other trap
-    assert(nethack_locc_base(NETHACK_GLYPH_BOULDER) == 21); // boulder!
-    assert(nethack_locc_base(NETHACK_GLYPH_OBJ_LO + 10) == 22); // generic item
-    assert(nethack_locc_base(NETHACK_GLYPH_BODY_OFF + 5) == 23); // corpse
-    assert(nethack_locc_base(42) == 24);        // visible monster
-    assert(nethack_locc_base(381 + 42) == 25);  // pet
-    assert(nethack_locc_base(763 + 42) == 28);  // detected monster
-    assert(nethack_locc_base(762) == 29);       // invisible marker
-    assert(nethack_locc_base(3000) == 30);      // other
+    assert(nethack_locc_base(2359 + 53) == 19); // spiked pit
+    assert(nethack_locc_base(2359 + 54) == 20); // hole
+    assert(nethack_locc_base(2359 + 55) == 21); // trapdoor
+    assert(nethack_locc_base(2359 + 58) == 22); // magic portal
+    assert(nethack_locc_base(2359 + 46) == 23); // bear trap
+    assert(nethack_locc_base(2359 + 47) == 24); // land mine
+    assert(nethack_locc_base(2359 + 59) == 25); // web
+    assert(nethack_locc_base(2359 + 42) == 26); // arrow/dart trap
+    assert(nethack_locc_base(2359 + 44) == 27); // rock/boulder trap
+    assert(nethack_locc_base(2359 + 49) == 28); // gas/rust/fire trap
+    assert(nethack_locc_base(2359 + 56) == 29); // telep/level telep
+    assert(nethack_locc_base(2359 + 61) == 30); // magic/anti-magic/poly
+    assert(nethack_locc_base(2359 + 45) == 31); // squeaky/statue/vibrating
+    assert(nethack_locc_base(2359 + 33) == 32); // ice
+    assert(nethack_locc_base(2359 + 35) == 33); // drawbridge
+    assert(nethack_locc_base(2359 + 39) == 34); // air/cloud
+    assert(nethack_locc_base(NETHACK_GLYPH_BOULDER) == 35); // boulder!
+    assert(nethack_locc_base(NETHACK_GLYPH_OBJ_LO + 10) == 36); // generic item
+    assert(nethack_locc_base(NETHACK_GLYPH_BODY_OFF + 5) == 37); // corpse
+    assert(nethack_locc_base(42) == 38);        // visible monster
+    assert(nethack_locc_base(381 + 42) == 39);  // pet
+    assert(nethack_locc_base(763 + 42) == 42);  // detected monster
+    assert(nethack_locc_base(762) == 43);       // invisible marker
+    assert(nethack_locc_base(3000) == 45);      // other
 
-    // Verify terrain radar classes (boulder=17, detected shopkeeper=16, invisible=255)
+    // Verify terrain radar classes (boulder=17, detected shopkeeper=16, water/lava=18, portal=19, invisible=255)
     assert(nethack_terrc_class(NETHACK_GLYPH_BOULDER) == 17);
     assert(nethack_terrc_class(NETHACK_GLYPH_OBJ_LO + 10) == 14);
     assert(nethack_terrc_class(762) == 255);
     assert(nethack_terrc_class(763 + NETHACK_PM_SHOPKEEPER) == 16);
     assert(nethack_terrc_class(763 + 0) == 15);
+    assert(nethack_terrc_class(2359 + 32) == 18); // water
+    assert(nethack_terrc_class(2359 + 34) == 18); // lava
+    assert(nethack_terrc_class(2359 + 58) == 19); // magic portal
 
     // Crafted synthetic map test on live env
     unsigned char* obs = (unsigned char*)env->agents[0].observations;
@@ -470,9 +485,16 @@ static void run_awkward_batch_sanitizer_sweep(void) {
                 o[NETHACK_OFF_INVTRUE + 2*s] = NETHACK_PAD_GLYPH & 0xff;
                 o[NETHACK_OFF_INVTRUE + 2*s + 1] = NETHACK_PAD_GLYPH >> 8;
             }
-            // eqidx valid
-            for (int k = 0; k < 6; k++) o[NETHACK_OFF_EQIDX + k] = 255;
+            // eqidx valid (13 entries)
+            for (int k = 0; k < NETHACK_EQIDX_N; k++) o[NETHACK_OFF_EQIDX + k] = 255;
             o[NETHACK_OFF_EQIDX + 6] = 0;
+            // 1 seen trap token on odd b
+            if ((b & 1) == 1) {
+                o[NETHACK_OFF_TOKT + 0] = 11; // PIT
+                o[NETHACK_OFF_TOKT + 1] = 2;
+                o[NETHACK_OFF_TOKT + 2] = (unsigned char)(-1);
+                o[NETHACK_OFF_TOKT + 3] = 4; // in_crop
+            }
             // 1 monster token on even b
             if ((b & 1) == 0) {
                 o[NETHACK_OFF_TOKM + 0] = (unsigned char)((b % 100) + 1);
