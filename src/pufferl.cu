@@ -1,6 +1,10 @@
 // CUDA
+#if defined(PUFFER_NETHACK) && defined(PUFFERLIB_BUILD_MAIN) && !defined(NH_AUDIT_HOOKS)
+#define NH_AUDIT_HOOKS 1
+#endif
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_profiler_api.h>
 #include <cublas_v2.h>
 #include <curand.h>
@@ -4500,12 +4504,17 @@ TrainResult launch_train(Ini* ini) {
 }
 
 #ifdef PUFFERLIB_BUILD_MAIN
+#if defined(PUFFER_NETHACK) && defined(NH_AUDIT_HOOKS)
+#define NH_AUTOPSY_EMBEDDED 1
+#include "nh_eval_autopsy.cu"
+#endif
+
 int main(int argc, char** argv) {
     setbuf(stdout, NULL);
     setbuf(stderr, NULL);
     if (argc < 2) {
         fprintf(stderr,
-            "usage: %s train|eval|match|sweep [latest|MODEL.bin] [--headless] "
+            "usage: %s train|eval|autopsy|match|sweep [latest|MODEL.bin] [--headless] "
             "[--section.key=value ...]\n",
             argv[0]);
         exit(1);
@@ -4517,6 +4526,20 @@ int main(int argc, char** argv) {
         assert(cudaGetDeviceCount(&total_gpus) == cudaSuccess && total_gpus >= 1
             && "no CUDA devices available");
     }
+#if defined(PUFFER_NETHACK) && defined(NH_AUDIT_HOOKS)
+    int want_autopsy = (strcmp(mode, "autopsy") == 0);
+    if (strcmp(mode, "eval") == 0) {
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--headless") == 0 || strcmp(argv[i], "--autopsy") == 0) {
+                want_autopsy = 1;
+                break;
+            }
+        }
+    }
+    if (want_autopsy) {
+        return nh_eval_autopsy_main(argc - 1, argv + 1);
+    }
+#endif
     int argi = 2;
     const char* model = NULL;
     if (strcmp(mode, "eval") == 0 && argi < argc && argv[argi][0] &&

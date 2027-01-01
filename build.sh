@@ -186,7 +186,7 @@ elif [ "$ENV" = "nethack" ]; then
     PH_DIR="vendor/pufferhack"
     make -C "$PH_DIR" -j"$(nproc)" all
     PH_LIB="$(pwd)/$PH_DIR/build"
-    INCLUDES+=(-I./$PH_DIR/include -I./$PH_DIR/src/third_party/fcontext/include)
+    INCLUDES+=(-I./$PH_DIR/include -I./$PH_DIR/src/third_party/fcontext/include -I./tools/nethack)
     EXTRA_LDFLAGS+=(-L"$PH_LIB" -lpufferhack
                     -Xlinker -rpath -Xlinker "$PH_LIB" -ldl)
 elif [ -d "ocean/$ENV" ]; then

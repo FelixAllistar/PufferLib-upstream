@@ -1972,7 +1972,9 @@ void puf_step(Nethack* env) {
     env->prev_dir = dh >= 0 ? (int)env->agents[0].actions[13 + dh] : -1;
     nethack_track_cant_hold(env); // before prompt handling blanks the message
 #ifdef NH_AUDIT_HOOKS
-    snprintf(env->audit_msg, sizeof(env->audit_msg), "%s", env->message ? (const char*)env->message : "");
+    if (env->audit) {
+        snprintf(env->audit_msg, sizeof(env->audit_msg), "%s", env->message ? (const char*)env->message : "");
+    }
 #endif
     nethack_handle_prompts(env);
     if (!env->obs.done) nle_obs_refresh(env->ctx, &env->obs);

@@ -3,6 +3,7 @@
 // history, NO training activations, NO gradients, NO Muon) with double-buffered GPU graphs
 // and OpenMP parallel PufferHack stepping.
 
+#ifndef NH_AUTOPSY_EMBEDDED
 #define NH_AUDIT_HOOKS 1
 
 #include <assert.h>
@@ -19,6 +20,7 @@
 #include <time.h>
 
 #include "pufferl.cu"
+#endif
 #include "nh_tape_fmt.h"
 
 /* NetHack 3.6.6 known healing potion glyphs = NETHACK_GLYPH_OBJ_LO (1906) + otyp */
@@ -2119,24 +2121,8 @@ static void write_probe_dump(void) {
             p->out_path, p->count, p->raw_dim, p->concat_dim, p->enc_dim, p->rnn_dim, NH_PROBE_NLABELS);
 }
 
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        fprintf(stderr,
-            "Usage: %s <model.bin> [options]\n"
-            "  --episodes N       Target episodes (default 256)\n"
-            "  --envs N           Total concurrent envs (default 64 local / 512 remote)\n"
-            "  --buffers B        CUDA double-buffers (default 2)\n"
-            "  --threads T        OpenMP CPU workers (default auto nproc)\n"
-            "  --seed S           Base seed (default 73)\n"
-            "  --top-k K          Hero tapes saved per category (default 3)\n"
-            "  --out DIR          Output directory (default autopsy_out)\n"
-            "  --no-graphs        Disable CUDA graphs\n"
-            "  --policy.hidden_size=H --policy.num_layers=L --env.multi_role=1 ...\n",
-            argv[0]);
-        return 1;
-    }
-
-    const char* model_path = argv[1];
+static int nh_eval_autopsy_main(int argc, char** argv) {
+    const char* model_path = NULL;
     int target_episodes = 256;
     int n_envs = -1;
     int n_bufs = 2;
@@ -2153,8 +2139,9 @@ int main(int argc, char** argv) {
     puf_ini_load_file(&ini, "config/default.ini");
     puf_ini_load_file(&ini, "config/nethack.ini");
 
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--episodes") == 0 && i + 1 < argc) target_episodes = atoi(argv[++i]);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--headless") == 0 || strcmp(argv[i], "--autopsy") == 0) continue;
+        else if (strcmp(argv[i], "--episodes") == 0 && i + 1 < argc) target_episodes = atoi(argv[++i]);
         else if (strcmp(argv[i], "--envs") == 0 && i + 1 < argc) n_envs = atoi(argv[++i]);
         else if (strcmp(argv[i], "--buffers") == 0 && i + 1 < argc) n_bufs = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) n_threads = atoi(argv[++i]);
@@ -2163,6 +2150,7 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_dir = argv[++i];
         else if (strcmp(argv[i], "--dump-probes") == 0 && i + 1 < argc) probe_path = argv[++i];
         else if (strcmp(argv[i], "--probe-max") == 0 && i + 1 < argc) probe_max = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) puf_ini_load_file(&ini, argv[++i]);
         else if (strcmp(argv[i], "--no-graphs") == 0) use_graphs = 0;
         else if (strncmp(argv[i], "--", 2) == 0 && strchr(argv[i], '=')) {
             char buf[512];
@@ -2170,7 +2158,37 @@ int main(int argc, char** argv) {
             char* eq = strchr(buf, '=');
             *eq = '\0';
             puf_ini_put(&ini, buf, eq + 1);
+            if (strcmp(buf, "base.eval_episodes") == 0 && atoi(eq + 1) > 0) target_episodes = atoi(eq + 1);
+            else if (strcmp(buf, "base.eval_agents") == 0 && atoi(eq + 1) > 0) n_envs = atoi(eq + 1);
+            else if (strcmp(buf, "base.seed") == 0) base_seed = strtoull(eq + 1, NULL, 0);
+        } else if (argv[i][0] != '-' && !model_path) {
+            model_path = argv[i];
+            puf_ini_put(&ini, "base.load_model_path", model_path);
         }
+    }
+
+    char resolved_model_path[2048];
+    if (!model_path || strcmp(model_path, "latest") == 0) {
+        model_path = puf_checkpoint_path_key(&ini, "load_model_path",
+            resolved_model_path, sizeof(resolved_model_path));
+    }
+
+    if (!model_path || !model_path[0]) {
+        fprintf(stderr,
+            "Usage: %s <model.bin> [options]\n"
+            "  --episodes N       Target episodes (default 256)\n"
+            "  --envs N           Total concurrent envs (default 64 local / 512 remote)\n"
+            "  --buffers B        CUDA double-buffers (default 2)\n"
+            "  --threads T        OpenMP CPU workers (default auto nproc)\n"
+            "  --seed S           Base seed (default 73)\n"
+            "  --top-k K          Hero tapes saved per category (default 3)\n"
+            "  --out DIR          Output directory (default autopsy_out)\n"
+            "  --dump-probes F    Dump Finlay 40-label probe binary (.nhprobe)\n"
+            "  --config FILE      Load experiment .ini overrides\n"
+            "  --no-graphs        Disable CUDA graphs\n"
+            "  --policy.hidden_size=H --policy.num_layers=L --env.multi_role=1 ...\n",
+            argv[0]);
+        return 1;
     }
 
     /* Auto-size concurrent envs cleanly to GPU VRAM & CPU cores */
@@ -2448,3 +2466,9 @@ int main(int argc, char** argv) {
     free(g_au.eps);
     return 0;
 }
+
+#ifndef NH_AUTOPSY_EMBEDDED
+int main(int argc, char** argv) {
+    return nh_eval_autopsy_main(argc, argv);
+}
+#endif
