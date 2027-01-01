@@ -42,6 +42,7 @@ extern int nle_lnc_bits(nle_ctx_t*);
 extern void nle_weight(nle_ctx_t*, int*, int*);
 extern int nle_spells(nle_ctx_t*, short*, signed char*, signed char*, int*, int);
 extern int nle_cast_blocked(nle_ctx_t*);
+extern int nle_kick_blocked(nle_ctx_t*);
 extern int nle_intrinsics(nle_ctx_t*);
 extern void nle_end(nle_ctx_t*);
 extern void nle_identity(nle_ctx_t*, int*, int*, int*, int*);
@@ -494,6 +495,8 @@ static void nethack_compute_mask(Nethack* env) {
     // blocking condition can never expire -- self-sealing wedge
     if (!castable || env->blstats[NLE_BL_HUNGER] >= 3 || nle_cast_blocked(env->ctx)) // public hunger band, not the exact counter
         mask[NETHACK_ACT_CAST] = 0;
+    if (nle_kick_blocked(env->ctx))
+        mask[NETHACK_ACT_KICK] = 0;
     // shop goods we can't pay for: picking them up incurs a bill the agent
     // has no way to settle, so gate on affordability (price is quoted to the
     // player on arrival, so this is public information)
@@ -578,7 +581,8 @@ static void nethack_compute_mask(Nethack* env) {
         if (!any) mask[NETHACK_ACT_SEARCH] = 1;
     }
 
-    // MOVE-head refinements: peaceful-adjacent and diagonal-door moves are void
+    // MOVE-head refinements: peaceful-adjacent, diagonal-door, and visible bars/tree moves are void
+    int blind = (env->blstats[NLE_BL_CONDITION] & 0x20L) != 0;
     unsigned char keep[NETHACK_NUM_DIRS];
     memcpy(keep, dirs, NETHACK_NUM_DIRS);
     int on_door = (tg >= 12 && tg <= 14);
@@ -587,6 +591,10 @@ static void nethack_compute_mask(Nethack* env) {
         long col = hero_x + NETHACK_DIR_DX[d], row = hero_y + NETHACK_DIR_DY[d];
         if (row < 0 || row >= NH_ROWS || col < 0 || col >= NH_COLS) continue;
         int g = env->glyphs[row * NH_COLS + col];
+        if (!blind && (g == 2376 || g == 2377)) {
+            dirs[d] = 0;
+            continue;
+        }
         if (g >= 0 && g < 381
             && nle_peaceful_at(env->ctx, (int)col + 1, (int)row)) {
             dirs[d] = 0;
@@ -598,8 +606,7 @@ static void nethack_compute_mask(Nethack* env) {
     for (int d = 0; d < NETHACK_NUM_DIRS; d++) open_moves |= dirs[d];
     if (!open_moves) memcpy(dirs, keep, NETHACK_NUM_DIRS); // cornered: restore
 
-    // RUN head: a run aimed at an adjacent hostile is void with p=1.0;
-    // directional only -- escape dirs stay
+    // RUN head: a run aimed at an adjacent hostile or visible bars/tree is void
     unsigned char* rdirs = dirs + 1 * NETHACK_NUM_DIRS;
     unsigned char rkeep[NETHACK_NUM_DIRS];
     memcpy(rkeep, rdirs, NETHACK_NUM_DIRS);
@@ -608,6 +615,10 @@ static void nethack_compute_mask(Nethack* env) {
         long col = hero_x + NETHACK_DIR_DX[d], row = hero_y + NETHACK_DIR_DY[d];
         if (row < 0 || row >= NH_ROWS || col < 0 || col >= NH_COLS) continue;
         int g = env->glyphs[row * NH_COLS + col];
+        if (!blind && (g == 2376 || g == 2377)) {
+            rdirs[d] = 0;
+            continue;
+        }
         if (g >= 0 && g < 381 && !nle_peaceful_at(env->ctx, (int)col + 1, (int)row))
             rdirs[d] = 0;
     }
@@ -680,6 +691,11 @@ static void nethack_pack_obs(Nethack* env) {
             for (int k = 0; k < 8 && !env->obs.done; k++) {
                 env->obs.action = 27;
                 nethack_engine_step(env);
+            }
+            if (!env->obs.done && env->blstats[NLE_BL_TIME] == turn) {
+                nethack_send_key(env, '.');
+                nethack_handle_prompts(env);
+                if (!env->obs.done) nle_obs_refresh(env->ctx, &env->obs);
             }
             env->stall_ctr = 0;
         }
